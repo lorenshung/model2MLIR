@@ -763,6 +763,41 @@ def _arith_build2(float_name: str, int_name: str):
     return build
 
 
+def _scale(value, factor, elem, ops):
+    """Append ``factor * value`` to ``ops`` and return it; a unit factor adds nothing."""
+    from xdsl.dialects.arith import ConstantOp, MulfOp, MuliOp
+    from xdsl.dialects.builtin import FloatAttr, IntegerAttr, IntegerType
+
+    if factor == 1:
+        return value
+    if isinstance(elem, IntegerType):
+        constant, multiply = ConstantOp(IntegerAttr(factor, elem, truncate_bits=True)), MuliOp
+    else:
+        constant, multiply = ConstantOp(FloatAttr(float(factor), elem)), MulfOp
+    product = multiply(value, constant.result)
+    ops.extend([constant, product])
+    return product.result
+
+
+def _alpha_elementwise(operands, meta, op_name, float_name, int_name):
+    """Lower ``a <op> alpha * b``. Half formats round once in ATen, so a scaled one is refused."""
+    from xdsl.dialects.builtin import BFloat16Type, Float16Type
+
+    # The Scalar overloads take alpha positionally; the Tensor overloads are keyword-only.
+    alpha = meta.get("_fx_kwargs", {}).get("alpha", _fx_arg(meta, 2, 1))
+    if alpha != 1 and isinstance(_element_type_from_meta(meta), (BFloat16Type, Float16Type)):
+        return _opaque_decomp("aten_" + op_name, operands[:2], meta, "elementwise", pattern_hint=op_name)
+    combine = _arith_build2(float_name, int_name)
+
+    def build(args, out_elem):
+        ops = []
+        scaled = _scale(args[1], alpha, out_elem, ops)
+        combined, result = combine([args[0], scaled], out_elem)
+        return [*ops, *combined], result
+
+    return _binary_elementwise(operands, meta, op_name, build)
+
+
 def _un_build(op_cls):
     def build(args, out_elem):
         op = op_cls(args[0])
@@ -839,7 +874,7 @@ def decompose_add_tensor(
     meta: dict[str, Any],
     node_name: str,
 ) -> DecompResult:
-    """Decompose aten.add.Tensor(a, b) -> element-wise add.
+    """Decompose aten.add.Tensor(a, b, alpha) -> element-wise ``a + alpha * b``.
 
     Handles the (tensor, scalar) form by materialising the scalar as a
     1-element constant tensor of the result dtype.
@@ -850,9 +885,7 @@ def decompose_add_tensor(
     elem = _element_type_from_meta(meta)
     result_type = TensorType(elem, [_coerce_static_dim(d) for d in val.shape])
 
-    from xdsl.dialects.arith import AddfOp
-
-    real = _binary_elementwise(operands, meta, "add", _arith_build2("AddfOp", "AddiOp"))
+    real = _alpha_elementwise(operands, meta, "add", "AddfOp", "AddiOp")
     if real is not None:
         return real
 
@@ -1251,7 +1284,7 @@ def decompose_addmm(
 ) -> DecompResult:
     """Decompose aten.addmm.default(bias, mat1, mat2, ...) -> matmul + bias add."""
 
-    from xdsl.dialects.builtin import IntegerType
+    from xdsl.dialects.builtin import BFloat16Type, Float16Type, IntegerType
     from xdsl.dialects.func import CallOp
 
     if isinstance(_t_elem(operands[1]), IntegerType):
@@ -1280,10 +1313,14 @@ def decompose_addmm(
     out_shape = _static_shape(val.shape)
     mm_res = matmul.results[0]
     elem = result_type.element_type
+    options = meta.get("_fx_kwargs", {})
+    alpha, beta = options.get("alpha", 1), options.get("beta", 1)
+    if (alpha, beta) != (1, 1) and isinstance(elem, (BFloat16Type, Float16Type)):
+        return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
     mb = _broadcast_map(_shape_of(operands[0]) or [], out_shape)
     if mb is not None and _t_elem(operands[0]) == elem and not any(d < 0 for d in out_shape):
         em = _elementwise(
-            [mm_res, operands[0]], result_type, _bin_build(AddfOp),
+            [mm_res, operands[0]], result_type, _addmm_build(alpha, beta, AddfOp),
             input_maps=[_broadcast_map(out_shape, out_shape), mb],
         )
         if em is not None:
@@ -1295,6 +1332,8 @@ def decompose_addmm(
             ops.extend(add_ops)
             return DecompResult(ops=ops, result=res, region_ids=region_ids, pattern_hint="addmm")
 
+    if (alpha, beta) != (1, 1):
+        return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
     # Fallback: keep the real matmul, opaque bias add.
     bias_add = CallOp("aten_bias_add", [operands[0], mm_res], [result_type])
     add_rid = _next_region_id("add")
@@ -1304,9 +1343,23 @@ def decompose_addmm(
     return DecompResult(ops=ops, result=bias_add.res[0], region_ids=region_ids)
 
 
+def _addmm_build(alpha, beta, add):
+    """Scalar body for ``alpha * product + beta * bias``; a zero ``beta`` ignores the bias."""
+
+    def build(args, elem):
+        ops: list[Operation] = []
+        result = _scale(args[0], alpha, elem, ops)
+        if beta != 0:
+            total = add(result, _scale(args[1], beta, elem, ops))
+            ops.append(total)
+            result = total.result
+        return ops, result
+
+    return build
+
+
 def _decompose_integer_addmm(operands, meta):
-    from xdsl.dialects.arith import AddiOp, ConstantOp, MuliOp
-    from xdsl.dialects.builtin import IntegerAttr
+    from xdsl.dialects.arith import AddiOp
 
     bias, lhs, rhs = operands
     elem = _t_elem(lhs)
@@ -1318,28 +1371,11 @@ def _decompose_integer_addmm(operands, meta):
             or any(type(x) is not int or not -(1 << 63) <= x < 1 << 63 for x in (alpha, beta))):
         return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
 
-    def scale(value, factor, ops):
-        if factor == 1:
-            return value
-        constant = ConstantOp(IntegerAttr(factor, elem, truncate_bits=True))
-        product = MuliOp(value, constant.result)
-        ops.extend([constant, product])
-        return product.result
-
-    def combine(args, _elem):
-        ops = []
-        product = scale(args[0], alpha, ops)
-        if beta != 0:
-            bias = scale(args[1], beta, ops)
-            addition = AddiOp(product, bias)
-            ops.append(addition)
-            product = addition.result
-        return ops, product
-
     ops, result = _matmul_opmath_2d(lhs, rhs, *shape, elem)
     if (alpha, beta) != (1, 0):
         inputs = [result, bias] if beta != 0 else [result]
-        body, result = _elementwise(inputs, TensorType(elem, shape), combine, input_maps=maps[:len(inputs)])
+        body, result = _elementwise(inputs, TensorType(elem, shape), _addmm_build(alpha, beta, AddiOp),
+                                    input_maps=maps[:len(inputs)])
         ops.extend(body)
     rid = _next_region_id("matmul")
     for op in ops:
@@ -4611,10 +4647,8 @@ def _decompose_activation(operands, meta, kind, build):
 
 
 def decompose_sub_tensor(operands, meta, node_name):
-    """aten.sub.Tensor(a, b) -> arith.subf via linalg.generic."""
-    from xdsl.dialects.arith import SubfOp
-
-    real = _binary_elementwise(operands, meta, "sub", _arith_build2("SubfOp", "SubiOp"))
+    """aten.sub.Tensor(a, b, alpha) -> ``a - alpha * b`` via linalg.generic."""
+    real = _alpha_elementwise(operands, meta, "sub", "SubfOp", "SubiOp")
     if real is not None:
         return real
     return _opaque_decomp("aten_sub", operands[:2], meta, "elementwise", pattern_hint="sub")
