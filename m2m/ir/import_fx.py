@@ -112,7 +112,8 @@ _reg("resize", "resize")
 _reg("attention", "sdpa")
 _reg("layout", "view", "reshape", "unsqueeze", "squeeze", "flatten", "permute",
      "transpose", "expand", "slice", "select", "slice_scatter", "split", "repeat",
-     "pad")
+     "pad", "flip", "diagonal", "unfold", "as_strided")
+_reg("pool", "max_pool2d", "avg_pool", "col2im")
 _reg("concat", "cat", "concat")
 _reg("gather_scatter", "gather", "embedding", "embedding_lookup", "index_gather",
      "mask_gather", "index_put", "mask_scatter")

@@ -80,6 +80,63 @@ def _chunk(input, chunks, dim=0):
     return torch.tensor_split(input, chunks, dim=dim)
 
 
+def _roll(input, shifts, dims=()):
+    if not dims:
+        return _roll(input.flatten(), shifts, (0,)).view(input.shape)
+    for shift, dim in zip(shifts, dims):
+        if input.size(dim) and (tail := shift % input.size(dim)):
+            input = torch.cat(input.split((input.size(dim) - tail, tail), dim)[::-1], dim)
+    return input
+
+
+def _diagonal_scatter(input, src, offset=0, dim1=0, dim2=1):
+    planes = input.movedim((dim1, dim2), (-2, -1))
+    columns = planes.size(-1)
+    start = offset if offset >= 0 else -offset * columns
+    end = start + src.size(-1) * (columns + 1)
+    flat = torch.slice_scatter(planes.flatten(-2), src.to(input.dtype), -1, start, end, columns + 1)
+    return flat.unflatten(-1, planes.shape[-2:]).movedim((-2, -1), (dim1, dim2))
+
+
+def _convolution_input_gradient(grad_output, input, weight, stride, padding, dilation, groups):
+    filters = weight.reshape(groups, weight.size(0) // groups, -1)
+    columns = filters.transpose(1, 2) @ grad_output.reshape(input.size(0), groups, filters.size(1), -1)
+    return _aten.col2im(columns.flatten(1, 2), input.shape[2:], weight.shape[2:], dilation, padding, stride)
+
+
+def _convolution_weight_gradient(image, kernel, weight, stride, padding, dilation, groups):
+    image = image.unflatten(1, (groups, -1)).permute(2, 1, 0, 3, 4).flatten(1, 2)
+    gradient = torch.convolution(image, kernel.transpose(0, 1), None, dilation, padding, stride, False, [0, 0], groups)
+    return gradient[..., :weight.size(2), :weight.size(3)].transpose(0, 1)
+
+
+def _convolution_backward(grad_output, input, weight, bias_sizes, stride, padding, dilation, transposed,
+                          output_padding, groups, output_mask):
+    """ATen rounds half gradients once per image and tap, which this does not reproduce, so they stay unlowered."""
+    spatial = weight.dim() - 2
+    if spatial > 2 or weight.dtype in (torch.float16, torch.bfloat16):
+        return NotImplemented
+    if spatial == 1:
+        grads = _convolution_backward(
+            grad_output.unsqueeze(2), input.unsqueeze(2), weight.unsqueeze(2), bias_sizes, [1, *stride],
+            [0, *padding], [1, *dilation], transposed, [0, *output_padding], groups, output_mask)
+        return *(None if grad is None else grad.squeeze(2) for grad in grads[:2]), grads[2]
+
+    stride, padding, dilation = (list(v) * (2 if len(v) == 1 else 1) for v in (stride, padding, dilation))
+    grad_input = grad_weight = grad_bias = None
+    if output_mask[0] and transposed:
+        grad_input = torch.convolution(grad_output, weight, None, stride, padding, dilation, False, [0, 0], groups)
+        grad_input = grad_input[..., :input.size(2), :input.size(3)]
+    elif output_mask[0]:
+        grad_input = _convolution_input_gradient(grad_output, input, weight, stride, padding, dilation, groups)
+    if output_mask[1]:
+        image, kernel = (grad_output, input) if transposed else (input, grad_output)
+        grad_weight = _convolution_weight_gradient(image, kernel, weight, stride, padding, dilation, groups)
+    if output_mask[2]:
+        grad_bias = grad_output.sum((0, 2, 3))
+    return grad_input, grad_weight, grad_bias
+
+
 def inline_set_grad_hops(gm, *, graph_signature=None) -> bool:
     """Flatten ALL ``wrap_with_*`` higher-order ops (torch.no_grad / torch.autocast regions,
     arbitrarily nested) by recursively rebuilding the FX graph.
@@ -234,6 +291,11 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.scaled_dot_product_attention.default: _sdpa,
     _aten.dropout.default: _dropout,
     _aten.chunk.default: _chunk,
+    _aten.roll.default: _roll,
+    _aten.diagonal_scatter.default: _diagonal_scatter,
+    _aten.convolution_backward.default: _convolution_backward,
+    **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
+                                        _aten.permute_copy.default, _aten.unbind_copy.int]),
 }
 
 
