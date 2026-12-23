@@ -764,7 +764,6 @@ def _arith_build2(float_name: str, int_name: str):
 
 
 def _scale(value, factor, elem, ops):
-    """Append ``factor * value`` to ``ops`` and return it; a unit factor adds nothing."""
     from xdsl.dialects.arith import ConstantOp, MulfOp, MuliOp
     from xdsl.dialects.builtin import FloatAttr, IntegerAttr, IntegerType
 
@@ -1344,8 +1343,6 @@ def decompose_addmm(
 
 
 def _addmm_build(alpha, beta, add):
-    """Scalar body for ``alpha * product + beta * bias``; a zero ``beta`` ignores the bias."""
-
     def build(args, elem):
         ops: list[Operation] = []
         result = _scale(args[0], alpha, elem, ops)

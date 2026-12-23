@@ -1,5 +1,3 @@
-"""``alpha`` and ``beta`` scale add, sub and addmm results exactly as PyTorch does."""
-
 import numpy as np
 import pytest
 import torch
