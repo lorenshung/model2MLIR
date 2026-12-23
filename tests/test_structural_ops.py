@@ -44,7 +44,7 @@ MOVES = {
     "diagonal": lambda x: (x.diagonal(), x.diagonal(-1, 2, 0), x.diagonal(2, 1, 2)),
     "diagonal_scatter": lambda x: (torch.diagonal_scatter(x, x[..., 0], 1, 1, 2),
                                    torch.diagonal_scatter(x, x[1:, 0].mT, -1, 0, 1),
-                                   torch.diagonal_scatter(x, x[:, 0].mT > 0, 1, 0, 1)),
+                                   torch.diagonal_scatter(x, x[:, 0].mT.double(), 1, 0, 1)),
     "unfold": lambda x: (x.unfold(2, 3, 2), x.unfold(0, 2, 1)),
     "as_strided": lambda x: (x.as_strided((2, 3), (7, 2), 4), x.as_strided((3, 3), (1, 1), 0),
                              x.as_strided((4,), (1,), 2), x.as_strided((), (), 3)),
