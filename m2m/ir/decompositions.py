@@ -4817,10 +4817,18 @@ def decompose_sigmoid(operands, meta, node_name):
 
 
 def decompose_neg(operands, meta, node_name):
-    """aten.neg.default(input) -> arith.negf via linalg.generic."""
-    from xdsl.dialects.arith import NegfOp
+    """aten.neg.default(input) -> arith.negf, or 0 - input for integers, via linalg.generic."""
+    from xdsl.dialects.arith import ConstantOp, NegfOp, SubiOp
+    from xdsl.dialects.builtin import IntegerAttr, IntegerType
 
-    real = _unary_elementwise(operands, meta, "neg", _un_build(NegfOp))
+    def build(args, elem):
+        if not isinstance(elem, IntegerType):
+            return _un_build(NegfOp)(args, elem)
+        zero = ConstantOp(IntegerAttr(0, elem))
+        negated = SubiOp(zero.result, args[0])
+        return [zero, negated], negated.result
+
+    real = _unary_elementwise(operands, meta, "neg", build)
     if real is not None:
         return real
     return _opaque_decomp("aten_neg", operands, meta, "elementwise", pattern_hint="neg")
@@ -7565,7 +7573,7 @@ def _pointwise(operands, meta, scalar_build, *, family: str, out_elem=None, prom
 
 
 # Compare / select family (cmp + select), all sharing the _pointwise core ----------
-_CMP_PREDICATE = {"eq": "oeq", "ne": "one", "lt": "olt", "le": "ole", "gt": "ogt", "ge": "oge"}
+_CMP_PREDICATE = {"eq": "oeq", "ne": "une", "lt": "olt", "le": "ole", "gt": "ogt", "ge": "oge"}
 _CMP_PREDICATE_INT = {"eq": "eq", "ne": "ne", "lt": "slt", "le": "sle", "gt": "sgt", "ge": "sge"}
 
 
@@ -7692,6 +7700,26 @@ def decompose_linspace(operands, meta, node_name):
     return DecompResult(ops=[empty, gen], result=gen.results[0], region_ids=[rid], pattern_hint="iota")
 
 
+def _integer_bound(kind: str, scalar, width: int, unsigned):
+    """The constant that compares in the tensor's integer type as ATen's promoted comparison does, or None."""
+    import math
+
+    if isinstance(scalar, float) and abs(scalar) < 1 << 24:
+        if kind in ("lt", "ge"):
+            scalar = math.ceil(scalar)
+        elif kind in ("le", "gt"):
+            scalar = math.floor(scalar)
+    low, high = (0, 1 << width) if unsigned else (-(1 << (width - 1)), 1 << (width - 1))
+    return int(scalar) if low <= scalar < high and scalar == int(scalar) else None
+
+
+def _mixes_int8_signedness(meta) -> bool:
+    import torch
+
+    values = [getattr(_fx_arg(meta, i), "meta", {}).get("val") for i in (0, 1)]
+    return {getattr(value, "dtype", None) for value in values} == {torch.int8, torch.uint8}
+
+
 def _make_compare(kind: str):
     """aten.{eq,ne,lt,le,gt,ge}.{Tensor,Scalar} -> arith.cmpf (family: compare, i1 out)."""
     from xdsl.dialects.builtin import IntegerType
@@ -7703,9 +7731,11 @@ def _make_compare(kind: str):
         from xdsl.dialects.arith import CmpfOp, CmpiOp
         from xdsl.dialects.builtin import IntegerType as _IT
 
+        unsigned = _cast_source_unsigned(operands, meta)
+
         def build(args, oe):
             if isinstance(args[0].type, _IT):  # integer compare
-                c = CmpiOp(args[0], args[1], pred_i)
+                c = CmpiOp(args[0], args[1], pred_i.replace("s", "u") if unsigned else pred_i)
             else:
                 c = CmpfOp(args[0], args[1], pred_f)
             return [c], c.results[0]
@@ -7714,7 +7744,11 @@ def _make_compare(kind: str):
         if len(ops_in) == 1:  # scalar form: splat the scalar to the lhs shape
             lhs_t = ops_in[0].type
             if isinstance(lhs_t, TensorType):
-                sp = _splat_scalar(_fx_arg(meta, 1, 0), TensorType(lhs_t.element_type, lhs_t.get_shape()))
+                scalar = _fx_arg(meta, 1, 0)
+                if isinstance(lhs_t.element_type, _IT):
+                    scalar = _integer_bound(kind, scalar, lhs_t.element_type.width.data, unsigned)
+                sp = None if scalar is None else _splat_scalar(
+                    scalar, TensorType(lhs_t.element_type, lhs_t.get_shape()))
                 if sp is not None:
                     pre, rhs = sp
                     real = _pointwise([ops_in[0], rhs], meta, build, family="compare", out_elem=IntegerType(1))
@@ -7722,7 +7756,8 @@ def _make_compare(kind: str):
                         real.ops[:0] = pre
                         return real
             return _opaque_decomp("aten_compare", operands[:2], meta, "compare", pattern_hint="compare")
-        real = _pointwise(ops_in[:2], meta, build, family="compare", out_elem=IntegerType(1))
+        real = None if _mixes_int8_signedness(meta) else _pointwise(
+            ops_in[:2], meta, build, family="compare", out_elem=IntegerType(1))
         if real is not None:
             return real
         return _opaque_decomp("aten_compare", operands[:2], meta, "compare", pattern_hint="compare")
