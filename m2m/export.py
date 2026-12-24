@@ -64,11 +64,12 @@ def _inline_grad_regions(exported: Any) -> None:
 # decomposition rounds differently. ATen's silu_kernel divides once, x / (1 + exp(-x)); the
 # decomposition x * sigmoid(x) rounds the sigmoid and then the product (1 to 3 ulp in FP32).
 _FRAMEWORK_KERNELS = (torch.ops.aten.silu.default, torch.ops.aten.silu_.default)
+_IMPORTER_FOLDS = (torch.ops.aten.col2im.default,)
 
 
 def _decomposition_table(exported: Any) -> dict[Any, Any]:
     table = dict(torch.export.default_decompositions())
-    for kernel in _FRAMEWORK_KERNELS:
+    for kernel in (*_FRAMEWORK_KERNELS, *_IMPORTER_FOLDS):
         table.pop(kernel, None)
     table.update(export_gap_decompositions())
     default_assert = torch.ops.aten._assert_async.default
