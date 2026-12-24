@@ -1487,33 +1487,79 @@ def _matmul_opmath_inputs(a, b, elem):
 
 
 def _integer_product_input(value):
-    """Recover an exact elementwise extension to express operand promotion inside the dot."""
+    """The operand before an exact integer extension, so that the product can extend it, and that extension.
+
+    The extension may come before moves of whole elements. Returns ``(ops, source, extension)``, where ``ops`` repeat
+    those moves on the unextended elements. Without an extension, the operand itself and None.
+    """
+    moves, source = [], value
+    while (step := _moved_from(source)) is not None:
+        moves.append(source.owner)
+        source = step
+    if (step := _extended_from(source)) is None:
+        return [], value, None
+    extension, ops, moved = source.owner.body.block.first_op, [], step
+    for move in reversed(moves):
+        copied, moved = _move_again(move, moved)
+        ops += copied
+    return ops, moved, type(extension)
+
+
+def _elementwise_copy(owner):
+    """Whether this generic reads one operand and writes one result, element by element, with an identity result map."""
     from xdsl.ir.affine import AffineMap
-    original = value
-    while True:
-        owner = value.owner
-        if (getattr(owner, "name", None) != "linalg.generic" or len(owner.inputs) != 1
-                or len(owner.outputs) != 1 or len(owner.results) != 1 or not isinstance(value.type, TensorType)):
-            break
-        source = owner.inputs[0]
-        shape = value.type.get_shape()
-        identity = AffineMap.identity(len(shape))
-        if (not isinstance(source.type, TensorType) or source.type.get_shape() != shape
-                or len(owner.iterator_types) != len(shape) or any(i.data.value != "parallel" for i in owner.iterator_types)
-                or any(m.data != identity for m in owner.indexing_maps)):
-            break
+
+    return (getattr(owner, "name", None) == "linalg.generic" and len(owner.inputs) == 1 and len(owner.results) == 1
+            and all(i.data.value == "parallel" for i in owner.iterator_types)
+            and owner.indexing_maps.data[1].data == AffineMap.identity(len(owner.iterator_types)))
+
+
+def _moved_from(value):
+    """The operand whose elements this value only moves, or None."""
+    owner = value.owner
+    if getattr(owner, "name", None) in ("tensor.collapse_shape", "tensor.expand_shape"):
+        return owner.operands[0]
+    if getattr(owner, "name", None) == "linalg.transpose":
+        return owner.inputs[0]
+    if _elementwise_copy(owner):
         block = owner.body.block
-        body = list(block.ops)
-        if (len(body) == 1 and body[0].name == "linalg.yield" and body[0].operands[0] is block.args[0]
-                and source.type == value.type):
-            value = source
-            continue
-        if (len(body) == 2 and body[0].name in {"arith.extsi", "arith.extui"}
-                and body[0].operands[0] is block.args[0] and body[1].name == "linalg.yield"
-                and body[1].operands[0] is body[0].results[0]):
-            return source, type(body[0])
-        break
-    return original, None
+        if len(block.ops) == 1 and block.first_op.operands[0] is block.args[0]:
+            return owner.inputs[0]
+    return None
+
+
+def _extended_from(value):
+    """The operand that this value extends element by element, or None."""
+    owner = value.owner
+    if not _elementwise_copy(owner) or owner.indexing_maps.data[0].data != owner.indexing_maps.data[1].data:
+        return None
+    block = owner.body.block
+    extends = (len(block.ops) == 2 and block.first_op.name in {"arith.extsi", "arith.extui"}
+               and block.first_op.operands[0] is block.args[0] and block.last_op.operands[0] is block.first_op.results[0])
+    return owner.inputs[0] if extends else None
+
+
+def _move_again(move, source):
+    """The same move for the elements of ``source``: ``(ops, result)``."""
+    from xdsl.dialects.linalg import GenericOp, YieldOp
+    from xdsl.ir import Block, Region
+
+    element = source.type.element_type
+    result_type = TensorType(element, move.results[0].type.get_shape())
+    if move.name in ("tensor.collapse_shape", "tensor.expand_shape"):
+        again = type(move).create(operands=[source], result_types=[result_type], properties=dict(move.properties),
+                                  attributes=dict(move.attributes))
+        return [again], again.results[0]
+    empty = _make_empty(result_type)
+    if move.name == "linalg.transpose":
+        again = _storage_transpose(source, empty.results[0], move.permutation, result_type)
+    else:
+        block = Block(arg_types=[element, element])
+        block.add_op(YieldOp(block.args[0]))
+        again = GenericOp(inputs=[source], outputs=[empty.results[0]], body=Region(block),
+                          indexing_maps=move.indexing_maps, iterator_types=move.iterator_types, result_types=[result_type])
+    again.attributes.update(move.attributes)
+    return [empty, again], again.results[0]
 
 
 def _batched_matmul(a, b, *, batch_rank, transpose_b, out_shape, elem):
@@ -1543,8 +1589,8 @@ def _batched_matmul(a, b, *, batch_rank, transpose_b, out_shape, elem):
     integer = isinstance(elem, IntegerType)
     zero = ConstantOp(IntegerAttr(0, elem) if integer else FloatAttr(0.0, elem), elem)
     init = SplatOp(zero.result, [], rt)
-    a, extend_a = _integer_product_input(a) if integer else (a, None)
-    b, extend_b = _integer_product_input(b) if integer else (b, None)
+    moves_a, a, extend_a = _integer_product_input(a) if integer else ([], a, None)
+    moves_b, b, extend_b = _integer_product_input(b) if integer else ([], b, None)
     blk = Block(arg_types=[_t_elem(a), _t_elem(b), elem])
     lhs, rhs, acc_in = blk.args
     if extend_a:
@@ -1565,7 +1611,7 @@ def _batched_matmul(a, b, *, batch_rank, transpose_b, out_shape, elem):
         iterator_types=[IteratorTypeAttr(par)] * (ndim - 1) + [IteratorTypeAttr(red)],
         result_types=[rt],
     )
-    ops, result = [*prefix, zero, init, gen], gen.results[0]
+    ops, result = [*prefix, *moves_a, *moves_b, zero, init, gen], gen.results[0]
     if elem != result_elem:
         narrow, result = _cast_tensor(result, out_shape, result_elem)
         ops += narrow
@@ -2559,47 +2605,18 @@ def _im2col_max_elems() -> int:
     return _IM2COL_MAX_ELEMS_DEFAULT
 
 
-def _identity_signed_i8_storage(value):
-    """Recover storage only from an exact elementwise signed i8 -> i32 extension.
+def _signed_i8_storage(value):
+    """The i8 tensor that an i32 value extends with its sign, and the operations that make it, or None.
 
-    No range assumption about an arbitrary i32 tensor licenses narrowing it. The
-    original all-parallel identity body must consist solely of extsi and yield.
+    No range assumption about an arbitrary i32 tensor licenses narrowing it.
     """
     from xdsl.dialects.arith import ExtSIOp
-    from xdsl.dialects.builtin import IntegerType
-    from xdsl.dialects.linalg import GenericOp, IteratorType, YieldOp
-    from xdsl.ir.affine import AffineMap
+    from xdsl.dialects.builtin import i8, i32
 
-    owner = value.owner
-    if not isinstance(owner, GenericOp) or len(owner.inputs) != 1 or len(owner.outputs) != 1:
-        return None
-    source = owner.inputs[0]
-    if not isinstance(source.type, TensorType) or not isinstance(value.type, TensorType):
-        return None
-    if source.type.get_shape() != value.type.get_shape():
-        return None
-    narrow, wide = source.type.element_type, value.type.element_type
-    if not (isinstance(narrow, IntegerType) and narrow.width.data == 8
-            and isinstance(wide, IntegerType) and wide.width.data == 32):
-        return None
-    rank = len(source.type.get_shape())
-    identity = AffineMap.identity(rank)
-    if len(owner.indexing_maps) != 2 or any(attr.data != identity for attr in owner.indexing_maps):
-        return None
-    if len(owner.iterator_types) != rank or any(it.data != IteratorType.PARALLEL for it in owner.iterator_types):
-        return None
-    if len(owner.body.blocks) != 1 or len(owner.results) != 1 or owner.results[0] is not value:
-        return None
-    block = owner.body.block
-    body = tuple(block.ops)
-    if len(block.args) != 2 or len(body) != 2:
-        return None
-    extend, end = body
-    if (not isinstance(extend, ExtSIOp) or extend.input is not block.args[0]
-            or extend.result.type != wide or not isinstance(end, YieldOp)
-            or tuple(end.arguments) != (extend.result,)):
-        return None
-    return source
+    ops, source, extension = _integer_product_input(value)
+    if extension is ExtSIOp and source.type.element_type == i8 and value.type.element_type == i32:
+        return ops, source
+    return None
 
 
 def _conv_im2col_matmul(inp, w, bias, *, in_shape, w_shape, out_shape, stride, padding,
@@ -2659,15 +2676,16 @@ def _conv_im2col_matmul(inp, w, bias, *, in_shape, w_shape, out_shape, stride, p
         return None
 
     # Keep accumulator/output arithmetic unchanged while gathering the exact i8
-    # storage underlying a pair of identity signed extensions. This is a source
+    # storage underlying a pair of signed extensions. This is a source
     # portability normalization, not a value-dependent narrowing of i32 inputs.
     storage_elem = elem
-    input_storage, weight_storage = _identity_signed_i8_storage(inp), _identity_signed_i8_storage(w)
+    ops: list[Operation] = []
+    input_storage, weight_storage = _signed_i8_storage(inp), _signed_i8_storage(w)
     if input_storage is not None and weight_storage is not None:
-        inp, w = input_storage, weight_storage
+        ops += [*input_storage[0], *weight_storage[0]]
+        inp, w = input_storage[1], weight_storage[1]
         storage_elem = inp.type.element_type
 
-    ops: list[Operation] = []
     cur = inp
     if ph or pw:
         padded = _pad_ops(inp, storage_elem, list(in_shape), [(0, 0), (0, 0), (ph, ph), (pw, pw)])
