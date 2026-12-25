@@ -354,14 +354,20 @@ def _cast_scalar_arg(x, dst, *, source_unsigned=False):
     return [op], op.results[0]
 
 
-def _cast_tensor(x: SSAValue, shape, dst_elem):
+def _reads_unsigned(meta, position):
+    """Whether the FX argument at ``position`` is an unsigned tensor, which signless MLIR types cannot tell."""
+    value = getattr(_fx_arg(meta, position), "meta", {}).get("val")
+    return str(getattr(value, "dtype", "")) == "torch.uint8"
+
+
+def _cast_tensor(x: SSAValue, shape, dst_elem, *, source_unsigned=False):
     """Elementwise cast a whole tensor to ``dst_elem`` (family ``cast``). Returns
     ``(ops, result_ssa)`` or ``None`` if shapes are dynamic. A no-op (``([], x)``)
     when the element type already matches."""
     if x.type.element_type == dst_elem:  # type: ignore[union-attr]
         return [], x
     rt = TensorType(dst_elem, list(shape))
-    return _elementwise([x], rt, lambda args, oe: _cast_scalar_arg(args[0], oe))
+    return _elementwise([x], rt, lambda args, oe: _cast_scalar_arg(args[0], oe, source_unsigned=source_unsigned))
 
 
 def _elementwise(
@@ -2302,8 +2308,7 @@ def decompose_copy(operands, meta, node_name):
     """aten.copy.default(self, src) -> broadcast src to self's shape (family: copy)."""
     if len(operands) >= 2:
         src = operands[1]
-        source = getattr(_fx_arg(meta, 1), "meta", {}).get("val")
-        unsigned = str(getattr(source, "dtype", "")) == "torch.uint8"
+        unsigned = _reads_unsigned(meta, 1)
         real = _pointwise([src], meta, lambda args, oe: _cast_scalar_arg(args[0], oe, source_unsigned=unsigned),
                           family="copy")
         if real is not None:
@@ -2356,11 +2361,13 @@ def decompose_slice_scatter(operands, meta, node_name):
 
     from xdsl.dialects.tensor import InsertSliceOp
 
+    casts, src = _cast_tensor(src, ss, inp.type.element_type, source_unsigned=_reads_unsigned(meta, 1))
     op = InsertSliceOp.from_static_parameters(src, inp, offsets, ss, strides)
     rid = _next_region_id("slice_scatter")
-    _attach_region_id(op, rid)
-    op.attributes["prov.family"] = StringAttr("slice")
-    return DecompResult(ops=[op], result=op.results[0], region_ids=[rid], pattern_hint="slice_scatter")
+    for each in (*casts, op):
+        _attach_region_id(each, rid)
+        each.attributes["prov.family"] = StringAttr("slice")
+    return DecompResult(ops=[*casts, op], result=op.results[0], region_ids=[rid], pattern_hint="slice_scatter")
 
 
 def decompose_any_real(operands, meta, node_name):
@@ -2393,8 +2400,9 @@ def decompose_any_real(operands, meta, node_name):
     comb = OrIOp(blk.args[0], blk.args[1])
     blk.add_op(comb)
     blk.add_op(YieldOp(comb.results[0]))
+    truth, x = _cast_tensor(x, in_shape, i1)
     red = ReduceOp(x, init.results[0], DenseArrayBase.from_list(i64, dims), Region(blk))
-    ops = [c0, init, red]
+    ops = [c0, init, *truth, red]
     res = red.results[0]
     if reduced != out_shape:
         res = _keepdim_reshape(ops, res, reduced, out_shape, i1)
@@ -4747,25 +4755,15 @@ def decompose_select_int(operands, meta, node_name):
     sizes[dim] = 1
     from xdsl.dialects.tensor import ExtractSliceOp
 
-    # Slice at FULL rank and reshape to the traced output shape, rather than asking
+    # Slice at FULL rank and reshape to the shape without ``dim``, rather than asking
     # extract_slice to rank-reduce. A rank-reducing extract_slice drops EVERY unit dim in
     # `sizes`, not just the selected one, so selecting from e.g. (2,1,2,6,32) yielded
     # (2,6,32) where torch says (1,2,6,32) -- and every consumer then saw the wrong rank.
     # (This surfaced as a permute silently falling back to opaque: the emitted transpose was
     # ill-typed and the verify-fallback discarded it.)
-    val: Any = meta.get("val")
-    out_shape = _static_shape(getattr(val, "shape", [])) if val is not None else None
-    if not out_shape or any(d < 0 for d in out_shape):
-        return _opaque_decomp("aten_select", operands[:1], meta, "layout", pattern_hint="select")
-    elem = src.type.element_type
     op = ExtractSliceOp.from_static_parameters(src, offsets, sizes, [1] * rank)
-    ops: list[Operation] = [op]
-    res = op.results[0]
-    red = _emit_reshape(res, list(out_shape), elem)
-    if red is None:
-        return _opaque_decomp("aten_select", operands[:1], meta, "layout", pattern_hint="select")
-    ops += red[0]
-    res = red[1]
+    reshape, res = _emit_reshape(op.results[0], in_shape[:dim] + in_shape[dim + 1:], src.type.element_type)
+    ops = [op, *reshape]
     rid = _next_region_id("select")
     for o in ops:
         _attach_region_id(o, rid)
@@ -6408,7 +6406,7 @@ def decompose_index_tensor(operands, meta, node_name):
     # advanced (broadcast) shape of the integer index tensors, and where it sits in output
     out_rank = len(out_shape)
     rank_adv = out_rank - (R - k)          # output dims contributed by the index broadcast
-    if rank_adv < 1 or p0 + rank_adv > out_rank:
+    if rank_adv < 0 or p0 + rank_adv > out_rank:
         return bail()
     adv_shape = out_shape[p0:p0 + rank_adv]
     # each index tensor broadcasts onto the adv block (output dims p0 .. p0+rank_adv-1)
@@ -6416,7 +6414,7 @@ def decompose_index_tensor(operands, meta, node_name):
     if any(m is None for m in base_maps):
         return bail()
 
-    from xdsl.dialects.arith import IndexCastOp
+    from xdsl.dialects.arith import AddiOp, CmpiOp, ConstantOp, IndexCastOp, SelectOp
     from xdsl.dialects.builtin import AffineMapAttr, IndexType
     from xdsl.dialects.linalg import GenericOp, IndexOp, IteratorType, IteratorTypeAttr, YieldOp
     from xdsl.dialects.tensor import EmptyOp, ExtractOp
@@ -6439,7 +6437,13 @@ def decompose_index_tensor(operands, meta, node_name):
     for d in range(p0):                                  # free leading: output dim d == source dim d
         ix = IndexOp(d); blk.add_op(ix); coords[d] = ix.results[0]
     for j, a in enumerate(blk.args[:k]):                 # gathered dims p0..pk
-        ic = IndexCastOp(a, IndexType()); blk.add_op(ic); coords[p0 + j] = ic.results[0]
+        ic = IndexCastOp(a, IndexType())
+        size, zero = (ConstantOp.from_int_and_width(n, IndexType()) for n in (src_shape[p0 + j], 0))
+        negative = CmpiOp(ic.results[0], zero.result, "slt")  # A negative index counts from the end.
+        shifted = AddiOp(ic.results[0], size.result)
+        inside = SelectOp(negative.results[0], shifted.results[0], ic.results[0])
+        blk.add_ops([ic, size, zero, negative, shifted, inside])
+        coords[p0 + j] = inside.results[0]
     for s in range(pk + 1, R):                           # free trailing source dims
         out_dim = p0 + rank_adv + (s - (pk + 1))
         ix = IndexOp(out_dim); blk.add_op(ix); coords[s] = ix.results[0]
@@ -6612,15 +6616,12 @@ def decompose_cumsum(operands, meta, node_name):
         return _ordered_cpu_float_cumsum(x, in_shape, dim_arg % len(in_shape), out_elem)
 
     from xdsl.dialects.arith import (
-        AddfOp,
         AddiOp,
         CmpiOp,
         ConstantOp,
-        ExtSIOp,
-        ExtUIOp,
         SelectOp,
     )
-    from xdsl.dialects.builtin import AffineMapAttr, FloatAttr, IntegerAttr, IntegerType
+    from xdsl.dialects.builtin import AffineMapAttr, IntegerAttr
     from xdsl.dialects.linalg import GenericOp, IndexOp, IteratorType, IteratorTypeAttr, YieldOp
     from xdsl.dialects.tensor import SplatOp
     from xdsl.ir import Block, Region
@@ -6636,10 +6637,7 @@ def decompose_cumsum(operands, meta, node_name):
     out_t = TensorType(out_elem, out_shape)
 
     # zero accumulator init (splat over the full result shape)
-    if isinstance(out_elem, IntegerType):
-        zero = ConstantOp(IntegerAttr(0, out_elem), out_elem)
-    else:
-        zero = ConstantOp(FloatAttr(0.0, out_elem), out_elem)
+    zero = ConstantOp(IntegerAttr(0, out_elem), out_elem)
     init = SplatOp(zero.result, [], out_t)
 
     # loop dims: rank parallel (i0..i_{rank-1}) + 1 reduction (j, the last)
@@ -6652,21 +6650,10 @@ def decompose_cumsum(operands, meta, node_name):
     i_idx = IndexOp(dim)
     j_idx = IndexOp(rank)
     cond = CmpiOp(j_idx.results[0], i_idx.results[0], "ule")   # j <= i (lower-triangular mask)
-    body = [i_idx, j_idx, cond]
-    # cast the read element to the accumulator dtype if needed
-    src = blk.args[0]
-    if in_elem != out_elem:
-        if isinstance(in_elem, IntegerType) and isinstance(out_elem, IntegerType):
-            cast = ExtUIOp(src, out_elem) if in_elem.width.data == 1 else ExtSIOp(src, out_elem)
-            body.append(cast)
-            src = cast.results[0]
-        else:
-            # non-int/int dtype change is uncommon for cumsum; bail to opaque
-            return _opaque_decomp("aten_cumsum", operands[:1], meta, "scan", pattern_hint="cumsum")
+    casts, src = _cast_scalar_arg(blk.args[0], out_elem, source_unsigned=_reads_unsigned(meta, 0))
     masked = SelectOp(cond.results[0], src, zero.result)
-    add = AddiOp(blk.args[1], masked.results[0]) if isinstance(out_elem, IntegerType) \
-        else AddfOp(blk.args[1], masked.results[0])
-    body += [masked, add]
+    add = AddiOp(blk.args[1], masked.results[0])
+    body = [i_idx, j_idx, cond, *casts, masked, add]
     for op in body:
         blk.add_op(op)
     blk.add_op(YieldOp(add.results[0]))
@@ -7622,8 +7609,10 @@ def decompose_where_self(operands, meta, node_name):
     from xdsl.dialects.arith import SelectOp
 
     def build(args, oe):
-        s = SelectOp(args[0], args[1], args[2])
-        return [s], s.results[0]
+        (first, a), (second, b) = (
+            _cast_scalar_arg(args[i], oe, source_unsigned=_reads_unsigned(meta, i)) for i in (1, 2))
+        s = SelectOp(args[0], a, b)
+        return [*first, *second, s], s.results[0]
 
     real = _pointwise(operands[:3], meta, build, family="select") if len(operands) >= 3 else None
     if real is not None:

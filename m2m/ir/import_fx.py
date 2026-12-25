@@ -55,6 +55,7 @@ from xdsl.dialects.builtin import (
     TensorType,
 )
 from xdsl.dialects.func import CallOp, FuncOp, ReturnOp
+from xdsl.dialects.linalg import YieldOp
 
 
 def FlatSymbolRefAttr_ref(name: str) -> FlatSymbolRefAttr:
@@ -971,6 +972,10 @@ class FXImporter:
                             if isinstance(op, CallOp):
                                 continue
                             op.verify()
+                            for end in op.walk():  # xDSL does not compare these types
+                                if isinstance(end, YieldOp) and [v.type for v in end.operands] != [
+                                        r.type.element_type for r in end.parent_op().results]:
+                                    raise TypeError(f"{end.parent_op().name} yields another type than its result")
                     except Exception as verr:  # noqa: BLE001
                         if external_rule:
                             raise ValueError(f"Out-of-tree decomposition {target_str} emitted invalid IR") from verr
