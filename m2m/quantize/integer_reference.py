@@ -24,9 +24,10 @@ from typing import Any, Iterable
 class IntegerReferenceResult:
     """Reference outputs and in-memory, exact-operand reduction diagnostics.
 
-    ``partial_sum_evidence`` describes the recorded mathematical K order, not a
-    hardware accumulation order or a serialized bundle certificate. The
-    conservative K * 128**2 bound remains the order-independent i32 safety gate.
+    ``partial_sum_evidence`` describes the recorded mathematical K order of the
+    operands minus their zero points, not a hardware accumulation order or a
+    serialized bundle certificate. The conservative bound of K times the largest
+    products of those operands remains the order-independent i32 safety gate.
     """
 
     output: Any
@@ -49,13 +50,14 @@ def _window(value: Any, rank: int) -> tuple[int, ...]:
 
 
 def _operand_identity(value: Any) -> dict[str, Any]:
-    """Bind a diagnostic to exact centered, signed-i8 operand bytes and shape."""
+    """Bind a diagnostic to exact centered operand bytes and shape, as i8 if they fit."""
     import torch
 
-    if value.numel() < 1 or bool(((value < -128) | (value > 127)).any()):
-        raise ValueError("partial-sum evidence requires nonempty signed-i8 operands")
-    raw = value.detach().to(device="cpu", dtype=torch.int8).contiguous().numpy().tobytes()
-    return {"dtype": "i8", "shape": [int(dim) for dim in value.shape],
+    if value.numel() < 1:
+        raise ValueError("partial-sum evidence requires nonempty operands")
+    wide = bool(((value < -128) | (value > 127)).any())
+    raw = value.detach().to(device="cpu", dtype=torch.int16 if wide else torch.int8).contiguous().numpy().tobytes()
+    return {"dtype": "i16" if wide else "i8", "shape": [int(dim) for dim in value.shape],
             "sha256": hashlib.sha256(raw).hexdigest()}
 
 
@@ -291,19 +293,20 @@ def run_pt2e_integer_reference(
             qvalue, scale, zero_point = (self.value(arg) for arg in node.args[:3])
             axis = node.args[3] if per_channel else None
             qmin, qmax, dtype = node.args[4:7] if per_channel else node.args[3:6]
+            low, high = (0, 255) if dtype == torch.uint8 else (-128, 127)
             if (
                 not isinstance(qvalue, torch.Tensor)
-                or qvalue.dtype != torch.int8
+                or qvalue.dtype != dtype
                 or not isinstance(qmin, int)
                 or not isinstance(qmax, int)
-                or qmin < -128
-                or qmax > 127
+                or qmin < low
+                or qmax > high
                 or qmin >= qmax
-                or dtype != torch.int8
+                or dtype not in (torch.int8, torch.uint8)
             ):
-                raise ValueError("integer reference requires a valid signed-int8 dequantize operand")
+                raise ValueError("integer reference requires a valid int8 or uint8 dequantize operand")
             if bool(((qvalue < qmin) | (qvalue > qmax)).any()):
-                raise ValueError("integer reference qvalues exceed the declared int8 range")
+                raise ValueError("integer reference qvalues exceed the declared range")
             if per_channel:
                 if axis != weight_axis or qvalue.ndim < 1:
                     raise ValueError(f"integer reference requires weight channel axis {weight_axis}")
@@ -326,18 +329,18 @@ def run_pt2e_integer_reference(
                         or zero_point.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64)
                         or zero_point.ndim != 1
                         or zero_point.numel() != qvalue.shape[axis]
-                        or bool((zero_point != 0).any())
+                        or bool(((zero_point < low) | (zero_point > high)).any())
                     ):
-                        raise ValueError("integer reference requires zero weight channel zero points")
+                        raise ValueError("integer reference requires weight channel zero points in the storage range")
                 return qvalue, scale, zero_point, axis
             if (
                 not isinstance(node.args[1], (int, float))
                 or not math.isfinite(float(scale))
                 or float(scale) <= 0
                 or not isinstance(node.args[2], int)
-                or zero_point != 0
+                or not low <= zero_point <= high
             ):
-                raise ValueError("integer reference requires a positive scalar scale and zero point 0")
+                raise ValueError("integer reference requires a positive scalar scale and a zero point in the storage range")
             return qvalue, scale, zero_point, None
 
         def centered(self, value: Any, zero_point: Any, *, channel_axis: int | None) -> Any:
@@ -346,6 +349,12 @@ def run_pt2e_integer_reference(
             if channel_axis is not None:
                 zp = zp.reshape((1,) * channel_axis + (-1,) + (1,) * (q.ndim - channel_axis - 1))
             return q - zp
+
+        def magnitude(self, value: Any, zero_point: Any) -> int:
+            """The largest centered value the storage type can hold."""
+            low, high = (0, 255) if value.dtype == torch.uint8 else (-128, 127)
+            zp = torch.as_tensor(zero_point)
+            return max(int(zp.max()) - low, high - int(zp.min()))
 
         def run_node(self, node: Any) -> Any:
             if node.op != "call_function" or node.target not in (*convolutions, linear, *matmuls):
@@ -374,8 +383,10 @@ def run_pt2e_integer_reference(
             output_axis = self.value(operands[1]).ndim - 1 if node.target in matmuls else 0
             qx, sx, zx, _ = self.qparams(operands[0], weight_axis=None)
             qw, sw, zw, weight_channel = self.qparams(operands[1], weight_axis=output_axis)
+            zw = 0 if zw is None else zw
             xq = self.centered(qx, zx, channel_axis=None)
-            wq = self.centered(qw, 0 if zw is None else zw, channel_axis=weight_channel)
+            wq = self.centered(qw, zw, channel_axis=weight_channel)
+            largest_product = self.magnitude(qx, zx) * self.magnitude(qw, zw)
             if node.target in matmuls:
                 bias = args[0] if addmm and kwargs.get("beta", 1) != 0 else None
             else:
@@ -384,7 +395,7 @@ def run_pt2e_integer_reference(
             if node.target == linear:
                 if xq.ndim < 2 or wq.ndim != 2 or xq.shape[-1] != wq.shape[-1]:
                     raise ValueError(f"invalid integer Linear geometry: {xq.shape}/{wq.shape}")
-                if xq.shape[-1] * 128 * 128 > (1 << 31) - 1:
+                if xq.shape[-1] * largest_product > (1 << 31) - 1:
                     raise ValueError("integer Linear may overflow its i32 accumulator")
                 acc = torch.matmul(xq, wq.transpose(-1, -2))
                 out = acc.to(torch.float32) * torch.as_tensor(
@@ -408,7 +419,7 @@ def run_pt2e_integer_reference(
                     or xq.shape[-1] != wq.shape[-2]
                 ):
                     raise ValueError(f"invalid integer Matmul geometry: {xq.shape}/{wq.shape}")
-                if xq.shape[-1] * 128 * 128 > (1 << 31) - 1:
+                if xq.shape[-1] * largest_product > (1 << 31) - 1:
                     raise ValueError("integer Matmul may overflow its i32 accumulator")
                 acc = torch.matmul(xq, wq)
                 out = acc.to(torch.float32) * torch.as_tensor(sx, dtype=torch.float32, device=acc.device)
@@ -444,7 +455,7 @@ def run_pt2e_integer_reference(
             if groups < 1 or channels != cin_group * groups or wq.shape[0] % groups:
                 raise ValueError(f"invalid grouped convolution geometry: {xq.shape}/{wq.shape}, groups={groups}")
             reduction = cin_group * math.prod(kernel)
-            if reduction * 128 * 128 > (1 << 31) - 1:
+            if reduction * largest_product > (1 << 31) - 1:
                 raise ValueError("integer convolution may overflow its i32 accumulator")
             # Windows are [N, C, *out, *kernel]. K is ordered (*kernel, channel), as the
             # integerized graph assembles each patch, so the MAC prefixes below are its own.

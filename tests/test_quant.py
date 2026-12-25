@@ -225,37 +225,6 @@ def test_pt2e_linear_integerization_preserves_frozen_qparams_and_bias():
     assert 'prov.aten = "aten._int_mm.default"' in lowered.mlir_text
 
 
-def test_pt2e_linear_integerization_refuses_nonzero_zero_point():
-    from m2m.quantize.integer_reference import run_pt2e_integer_reference
-    from m2m.quantize.integerize import integerize_pt2e
-
-    class Asymmetric(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.register_buffer("qweight", torch.ones((8, 8), dtype=torch.int8))
-
-        def forward(self, x):
-            qx = torch.ops.quantized_decomposed.quantize_per_tensor.default(
-                x, 0.125, 1, -128, 127, torch.int8
-            )
-            dx = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
-                qx, 0.125, 1, -128, 127, torch.int8
-            )
-            dw = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
-                self.qweight, 0.25, 0, -127, 127, torch.int8
-            )
-            return torch.ops.aten.linear.default(dx, dw, None)
-
-    inputs = (torch.randn(2, 8),)
-    captured = torch.export.export(Asymmetric().eval(), inputs).module()
-    with pytest.raises(ValueError, match="zero point 0"):
-        run_pt2e_integer_reference(captured, inputs, expected_contractions=1)
-    _, receipt = integerize_pt2e(captured, inputs)
-    assert receipt["linear_seen"] == 1
-    assert receipt["linear_integerized"] == 0
-    assert "zero point 0" in receipt["refusals"][0]["reason"]
-
-
 def test_pt2e_conv_integerization_preserves_window_scales_and_bias():
     from m2m.quantize.integerize import integerize_pt2e
 

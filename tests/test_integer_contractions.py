@@ -14,28 +14,32 @@ from tests.test_activation_boundary_semantics import native_activation
 
 A = torch.ops.aten
 Q = torch.ops.quantized_decomposed
-I8 = (-128, 127, torch.int8)
+I8, U8 = (-128, 127, torch.int8), (0, 255, torch.uint8)
 X_SCALE = 0.03
 
 
-def codes(*shape, seed=0):
-    return torch.randint(-128, 128, shape, generator=torch.Generator().manual_seed(seed), dtype=torch.int8)
+def codes(*shape, seed=0, dtype=torch.int8):
+    low = -128 if dtype == torch.int8 else 0
+    return torch.randint(low, low + 256, shape, generator=torch.Generator().manual_seed(seed), dtype=dtype)
 
 
 class Site(nn.Module):
     """``contract`` of an activation and a stored weight with one scale per output channel."""
 
-    def __init__(self, contract, weight, channels, axis=0):
+    def __init__(self, contract, weight, channels, axis=0, activation=(0, *I8), zeros=None):
         super().__init__()
-        self.contract, self.axis = contract, axis
+        self.contract, self.axis, self.activation = contract, axis, activation
+        self.bounds = I8 if weight.dtype == torch.int8 else U8
         self.register_buffer("weight", weight)
         self.register_buffer("scales", torch.linspace(0.004, 0.02, channels))
-        self.register_buffer("zeros", torch.zeros(channels, dtype=torch.int64))
+        self.register_buffer("zeros", torch.zeros(channels, dtype=torch.int64) if zeros is None else zeros)
         self.register_buffer("bias", torch.linspace(-3, 5, channels))
 
     def forward(self, x):
-        return self.contract(Q.dequantize_per_tensor(x, X_SCALE, 0, *I8),
-                             Q.dequantize_per_channel(self.weight, self.scales, self.zeros, self.axis, *I8), self.bias)
+        if x.is_floating_point():
+            x = Q.quantize_per_tensor(x, X_SCALE, *self.activation)
+        return self.contract(Q.dequantize_per_tensor(x, X_SCALE, *self.activation), Q.dequantize_per_channel(
+            self.weight, self.scales, self.zeros, self.axis, *self.bounds), self.bias)
 
 
 def check(site, x, exact):
@@ -118,6 +122,62 @@ def test_a_matmul_with_one_matrix_for_every_batch_is_exact(x_shape):
     site = Site(lambda x, w, b: x @ w, codes(11, 7, seed=1), 7, axis=1)
     receipt = check(site, x, (x.double() @ site.weight.double()).float() * torch.tensor(X_SCALE) * site.scales)
     assert receipt["integer_mm_emitted"] == 1
+
+
+CONTRACTIONS = {
+    "linear": (F.linear, (3, 5, 11), (7, 11), 0, [-1]),
+    "matmul": (lambda x, w, b: x @ w, (3, 5, 11), (3, 11, 7), 2, [-1]),
+    "shared_matmul": (lambda x, w, b: x @ w, (3, 5, 11), (11, 7), 1, [-1]),
+    "conv2d": (lambda x, w, b: F.conv2d(x, w, b, (2, 1), (1, 3), (1, 2)), (2, 6, 11, 8), (4, 6, 3, 2), 0, [-1, 1, 1]),
+    "conv1d_grouped": (lambda x, w, b: F.conv1d(x, w, b, 2, 3, groups=3), (2, 6, 17), (9, 2, 5), 0, [-1, 1]),
+}
+
+
+@pytest.mark.parametrize("weight_dtype, first_zero, step", [(torch.int8, 0, 0), (torch.int8, -90, 7), (torch.uint8, 131, 5)])
+@pytest.mark.parametrize("activation", [(0, *I8), (9, *I8), (-128, *I8), (128, *U8), (3, *U8)], ids=str)
+@pytest.mark.parametrize("quantized_here", [False, True])
+@pytest.mark.parametrize("name", CONTRACTIONS)
+def test_zero_points_and_unsigned_codes_are_exact(name, quantized_here, activation, weight_dtype, first_zero, step):
+    contract, x_shape, w_shape, axis, along = CONTRACTIONS[name]
+    channels = w_shape[axis]
+    x = codes(*x_shape, dtype=activation[-1])
+    zeros = first_zero + step * torch.arange(channels)
+    site = Site(contract, codes(*w_shape, seed=1, dtype=weight_dtype), channels, axis, activation, zeros)
+    centered = site.weight.double() - zeros.reshape(-1, *[1] * (len(w_shape) - axis - 1))
+    exact = contract(x.double() - activation[0], centered, None).float() * torch.tensor(X_SCALE)
+    exact = exact * site.scales.reshape(along)
+    if "matmul" not in name:
+        exact = exact + site.bias.reshape(along)
+    check(site, (x.float() - activation[0]) * X_SCALE if quantized_here else x, exact)
+
+
+@pytest.mark.parametrize("dtype, zero, weight_zero", [(torch.int8, 9, -4), (torch.uint8, 128, 0), (torch.uint8, 7, 90)])
+def test_a_compiled_product_with_zero_points_equals_the_rewrite(tmp_path, dtype, zero, weight_zero):
+    class Convolution(nn.Module):
+        def forward(self, values):
+            x, w = values[: 2 * 4 * 17].reshape(2, 4, 17), values[2 * 4 * 17 :].reshape(6, 2, 5)
+            bounds = I8 if dtype == torch.int8 else U8
+            return F.conv1d(Q.dequantize_per_tensor(x, X_SCALE, zero, *bounds),
+                            Q.dequantize_per_tensor(w, 0.01, weight_zero, *bounds), padding=2, groups=2)
+
+    values = codes(2 * 4 * 17 + 6 * 2 * 5, dtype=dtype)
+    integer, receipt = integerize_pt2e(torch.export.export(Convolution(), (values,)).module(), (values,))
+    assert receipt["refusals"] == []
+    allow_exported_model_train_eval(integer)
+    compiled = native_activation(tmp_path, integer, values.numpy(), "-O2")
+    torch.testing.assert_close(torch.from_numpy(compiled), integer(values), atol=0, rtol=0)
+
+
+def test_every_integer_product_has_signed_operands():
+    x = torch.randn(5, 11)
+    site = Site(F.linear, codes(7, 11, seed=1, dtype=torch.uint8), 7, activation=(3, *U8), zeros=torch.full((7,), 90))
+    integer, _ = integerize_pt2e(torch.export.export(site, (x,)).module(), (x,))
+    allow_exported_model_train_eval(integer)
+    module = m2m.convert(integer, (x,)).module
+    assert "uint8" not in str(module)
+    (product,) = [op for op in module.walk() if op.name == "linalg.generic"
+                  and getattr(op.attributes.get("prov.op"), "data", None) == "int_matmul"]
+    assert [op.name for op in product.body.block.ops][:2] == ["arith.extsi", "arith.extsi"]
 
 
 def test_a_transposed_convolution_is_refused_by_name():
