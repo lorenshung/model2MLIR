@@ -699,9 +699,9 @@ def _binary_elementwise(operands, meta, op_name, scalar_build):
     elem = _element_type_from_meta(meta)
     result_elem = elem
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
-    # Framework mul/div keep Python scalar coefficients at opmath precision.
+    # Framework mul/div keep a Python scalar, or a 0-D second operand, at opmath precision.
     # Add/sub instead round the scalar to the tensor dtype before arithmetic.
-    if (len(operands) == 1 and op_name in {"mul", "div"}
+    if ((len(operands) == 1 or _shape_of(operands[1]) == []) and op_name in {"mul", "div"}
             and isinstance(elem, (BFloat16Type, Float16Type))):
         elem = f32
     result_type = TensorType(elem, out_shape)
@@ -1338,14 +1338,18 @@ def decompose_addmm(
 ) -> DecompResult:
     """Decompose aten.addmm.default(bias, mat1, mat2, ...) -> matmul + bias add."""
 
-    from xdsl.dialects.builtin import BFloat16Type, Float16Type, IntegerType
+    from xdsl.dialects.builtin import IntegerType
     from xdsl.dialects.func import CallOp
 
-    if isinstance(_t_elem(operands[1]), IntegerType):
+    result_elem = _t_elem(operands[1])
+    if isinstance(result_elem, IntegerType):
         return _decompose_integer_addmm(operands, meta)
+    elem = _opmath(result_elem)
     val: Any = meta["val"]
-    result_type = TensorType(_t_elem(operands[1]), _static_shape(val.shape))
-    ops: list[Operation] = []
+    result_type = TensorType(elem, _static_shape(val.shape))
+    casts = [_cast_tensor(operand, _shape_of(operand), elem) for operand in operands]
+    ops: list[Operation] = [op for cast, _ in casts for op in cast]
+    operands = [value for _, value in casts]
     region_ids: list[str] = []
 
     mm_empty = _make_empty(result_type)
@@ -1366,11 +1370,8 @@ def decompose_addmm(
 
     out_shape = _static_shape(val.shape)
     mm_res = matmul.results[0]
-    elem = result_type.element_type
     options = meta.get("_fx_kwargs", {})
     alpha, beta = options.get("alpha", 1), options.get("beta", 1)
-    if (alpha, beta) != (1, 1) and isinstance(elem, (BFloat16Type, Float16Type)):
-        return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
     mb = _broadcast_map(_shape_of(operands[0]) or [], out_shape)
     if mb is not None and _t_elem(operands[0]) == elem and not any(d < 0 for d in out_shape):
         em = _elementwise(
@@ -1384,7 +1385,10 @@ def decompose_addmm(
                 _attach_region_id(op, add_rid)
             region_ids.append(add_rid)
             ops.extend(add_ops)
-            return DecompResult(ops=ops, result=res, region_ids=region_ids, pattern_hint="addmm")
+            narrow, res = _cast_tensor(res, out_shape, result_elem)
+            for op in (*(op for cast, _ in casts for op in cast), *narrow):
+                _attach_region_id(op, add_rid)
+            return DecompResult(ops=[*ops, *narrow], result=res, region_ids=region_ids, pattern_hint="addmm")
 
     if (alpha, beta) != (1, 1):
         return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
@@ -1481,15 +1485,19 @@ def _opaque_decomp(
     )
 
 
-def _matmul_opmath_inputs(a, b, elem):
-    """Half contractions multiply and accumulate in f32, then narrow once."""
+def _opmath(elem):
+    """The type ATen computes in: half values are added, multiplied and divided in f32 and rounded once."""
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
 
-    if isinstance(elem, (BFloat16Type, Float16Type)):
-        aops, a = _cast_tensor(a, _shape_of(a), f32)
-        bops, b = _cast_tensor(b, _shape_of(b), f32)
-        return [*aops, *bops], a, b, f32
-    return [], a, b, elem
+    return f32 if isinstance(elem, (BFloat16Type, Float16Type)) else elem
+
+
+def _matmul_opmath_inputs(a, b, elem):
+    """Half contractions multiply and accumulate in f32, then narrow once."""
+    elem = _opmath(elem)
+    aops, a = _cast_tensor(a, _shape_of(a), elem)
+    bops, b = _cast_tensor(b, _shape_of(b), elem)
+    return [*aops, *bops], a, b, elem
 
 
 def _integer_product_input(value):
@@ -2477,8 +2485,10 @@ def decompose_mean_dim(operands, meta, node_name):
     in_shape = _shape_of(x)
     if in_shape is None or any(d < 0 for d in in_shape):
         return _opaque_decomp("aten_mean_dim", operands, meta, "reduce", pattern_hint="reduce_mean")
-    elem = _t_elem(x)
     val: Any = meta["val"]
+    result_elem = _element_type_from_meta(meta)
+    elem = _opmath(result_elem)
+    casts, x = _cast_tensor(x, in_shape, elem)
     out_shape = _static_shape(getattr(val, "shape", []))
     dims = _fx_arg(meta, 1, None)
     if dims is None:
@@ -2510,10 +2520,10 @@ def decompose_mean_dim(operands, meta, node_name):
     dv = _elementwise([summ, sp[1]], rt, _bin_build(DivfOp))
     if dv is None:
         return _opaque_decomp("aten_mean_dim", operands, meta, "reduce", pattern_hint="reduce_mean")
-    ops += dv[0]
-    res = dv[1]
+    narrow, res = _cast_tensor(dv[1], rsh, result_elem)
+    ops = [*casts, *ops, *dv[0], *narrow]
     if rsh != out_shape:  # keepdim -> reshape to insert size-1 dims
-        res = _keepdim_reshape(ops, res, rsh, out_shape, elem)
+        res = _keepdim_reshape(ops, res, rsh, out_shape, result_elem)
         if res is None:
             return _opaque_decomp("aten_mean_dim", operands, meta, "reduce", pattern_hint="reduce_mean")
     rid = _next_region_id("reduce")
@@ -5874,7 +5884,9 @@ def decompose_sum_dim(operands, meta, node_name):
             return _opaque_decomp("aten_sum", operands[:1], meta, "reduce", pattern_hint="reduce_sum")
         ops += cast[0]
         x = cast[1]
-        elem = out_elem
+    elem = _opmath(out_elem)
+    casts, x = _cast_tensor(x, in_shape, elem)
+    ops += casts
     add_cls = AddiOp if isinstance(elem, IntegerType) else AddfOp
     dims = _fx_arg(meta, 1, meta.get("_fx_kwargs", {}).get("dim"))
     if dims is None or isinstance(dims, (list, tuple)) and not dims:
@@ -5885,10 +5897,10 @@ def decompose_sum_dim(operands, meta, node_name):
         dims = list(dims)
     dims = [d % len(in_shape) for d in dims]
     rops, summ, rsh = _reduce(x, in_shape, dims, 0, add_cls, elem)
-    ops += rops
-    res = summ
+    narrow, res = _cast_tensor(summ, rsh, out_elem)
+    ops += [*rops, *narrow]
     if rsh != out_shape:
-        res = _keepdim_reshape(ops, res, rsh, out_shape, elem)
+        res = _keepdim_reshape(ops, res, rsh, out_shape, out_elem)
         if res is None:
             return _opaque_decomp("aten_sum", operands[:1], meta, "reduce", pattern_hint="reduce_sum")
     rid = _next_region_id("reduce")

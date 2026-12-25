@@ -34,6 +34,6 @@ def test_scaled_operands_match_framework(tmp_path, name):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("name", ["add_tensor", "sub_scalar", "addmm"])
+@pytest.mark.parametrize("name", ["add_tensor", "sub_scalar"])
 def test_scaled_half_operands_are_refused(name, dtype):
     assert convert(Call(CALLS[name]), (torch.ones(3, 3, dtype=dtype),)).opaque_calls
