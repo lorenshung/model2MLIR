@@ -47,7 +47,8 @@ def test_layer_norm_statistics_over_two_axes_with_an_infinite_element(tmp_path):
 
 @pytest.mark.parametrize("call", [
     lambda x: A.native_layer_norm.default(x.to(BF16), [6], x[0, 0], None, 1e-5),
-], ids=["layer_norm"])
+    lambda x: A.native_group_norm.default(x[0].to(BF16), x[0, 0], None, 5, 6, 1, 2, 1e-5),
+], ids=["layer_norm", "group_norm"])
 def test_the_statistics_of_a_half_input_take_the_type_of_an_f32_parameter(call):
     assert [result.dtype for result in call(VALUES)] == [BF16, F32, F32]
     outputs = m2m.convert(Results(call), (VALUES,)).module.ops.first.function_type.outputs
@@ -101,3 +102,20 @@ def test_log_softmax(tmp_path, dtype, dim):
 
     # A half result is exact: ATen's last-dimension kernel rounds the sum and its logarithm to the half type.
     assert_native(tmp_path, call, x, rtol=0 if dtype in (F16, BF16) else 1e-5, atol=0)
+
+
+@FLOATS
+@AFFINE
+@pytest.mark.parametrize("groups", [1, 3])
+def test_group_norm_returns_its_statistics(tmp_path, dtype, affine, groups):
+    def call(x):
+        weight, bias = parameters(x, affine)
+        return A.native_group_norm.default(x.reshape(2, 6, 10), weight, bias, 2, 6, 10, groups, 1e-5)
+
+    check(tmp_path, call, VALUES, dtype)
+
+
+@pytest.mark.parametrize("x", [torch.ones(2, 6, 4, 4).contiguous(memory_format=torch.channels_last), torch.ones(2, 6, 0)],
+                         ids=["channels_last", "no_elements"])
+def test_group_norm_kernels_that_are_not_reproduced_are_refused(x):
+    assert list(m2m.convert(Results(lambda x: F.group_norm(x, 3)), (x,)).opaque_calls) == ["aten_native_group_norm_default"]

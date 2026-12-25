@@ -142,6 +142,20 @@ def _std(x, dim=None, *, correction=None, keepdim=False):
     return _std_mean(x, dim, correction=correction, keepdim=keepdim)[0]
 
 
+def _native_group_norm(x, weight, bias, batch, channels, inner, groups, eps):
+    """Torch's decomposition. ATen keeps the statistics of a half input in f32 when a parameter is f32.
+
+    A channels-last input takes another ATen kernel, whose E[x^2] - E[x]^2 this does not reproduce.
+    """
+    if batch and not inner or torch._prims_common.suggest_memory_format(x) is not torch.contiguous_format:
+        return NotImplemented
+    half = x.dtype in _HALF
+    out, mean, rstd = torch._decomp.decomposition_table[_aten.native_group_norm.default](
+        x.float() if half else x, weight, bias, batch, channels, inner, groups, eps)
+    kept = torch.float32 if any(p is not None and p.dtype is torch.float32 for p in (weight, bias)) else x.dtype
+    return out.to(x.dtype), mean.to(kept), rstd.to(kept)
+
+
 def _log_softmax(x, dim, half_to_float):
     """ATen's last-dimension kernel stores the sum and its logarithm in the half type."""
     if x.dim() == 0:
@@ -365,6 +379,7 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.std.correction: _std,
     _aten.std_mean.correction: _std_mean,
     _aten._log_softmax.default: _log_softmax,
+    _aten.native_group_norm.default: _native_group_norm,
     **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
                                         _aten.permute_copy.default, _aten.unbind_copy.int]),
 }
