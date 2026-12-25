@@ -32,6 +32,7 @@ from xdsl.dialects.math import Atan2Op
 from xdsl.dialects.tensor import EmptyOp
 from xdsl.ir import Operation, SSAValue
 
+from m2m.ir import indexing
 from m2m.ir.float_storage import lower_decode, lower_encode
 
 _CONV_LOWERINGS = ("auto", "direct", "grouped_direct", "im2col")
@@ -6496,7 +6497,7 @@ def decompose_index_put(operands, meta, node_name):
     if self_shape is None or any(d < 0 for d in self_shape) \
             or not isinstance(mask.type, TensorType) \
             or not isinstance(mask.type.element_type, IntegerType) or mask.type.element_type.width.data != 1 \
-            or _shape_of(mask) != self_shape:
+            or _shape_of(mask) != self_shape or _fx_arg(meta, 3, False):
         return _opaque_decomp("aten_index_put", operands[:1], meta, "scatter", pattern_hint="index_put")
 
     from xdsl.dialects.arith import AddiOp, ConstantOp
@@ -8365,6 +8366,7 @@ for _k in ("eq", "ne", "lt", "le", "gt", "ge"):
 for _view, _overload in (("detach", "default"), ("select", "int"), ("slice", "Tensor"), ("split", "Tensor"),
                          ("view", "default"), ("view", "dtype")):
     DECOMPOSITION_TABLE[f"aten.{_view}_copy.{_overload}"] = DECOMPOSITION_TABLE[f"aten.{_view}.{_overload}"]
+DECOMPOSITION_TABLE.update(indexing.LOWERINGS)
 
 
 def _fmod_build(args, out_elem):

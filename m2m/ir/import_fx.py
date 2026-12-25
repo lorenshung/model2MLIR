@@ -105,7 +105,7 @@ _reg("select", "where")
 _reg("minmax", "maximum", "minimum", "minmax")
 _reg("logical", "logical_and", "logical_not")
 _reg("bitwise", "bitwise_and", "bitwise_xor", "bitwise_not", "bitwise_right_shift")
-_reg("reduce", "reduce", "reduce_sum", "reduce_mean", "sum", "mean", "any", "bool_reduce")
+_reg("reduce", "reduce", "reduce_sum", "reduce_mean", "reduce_prod", "sum", "mean", "any", "bool_reduce")
 _reg("arg_reduce", "aten_min_dim", "aten_max_dim", "aten_argmin", "aten_argmax")
 _reg("contraction", "matmul", "batch_matmul", "int_matmul", "addmm", "linear",
      "conv2d", "convolution", "convolution_im2col_matmul",
@@ -120,7 +120,7 @@ _reg("layout", "view", "reshape", "unsqueeze", "squeeze", "flatten", "permute",
 _reg("pool", "max_pool2d", "avg_pool", "col2im")
 _reg("concat", "cat", "concat")
 _reg("gather_scatter", "gather", "embedding", "embedding_lookup", "index_gather",
-     "mask_gather", "index_put", "mask_scatter")
+     "mask_gather", "index_put", "mask_scatter", "scatter", "nonzero")
 _reg("scan", "cumsum")
 _reg("search", "bucketize")
 _reg("random", "rand", "randn", "randperm", "native_dropout")

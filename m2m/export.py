@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from m2m.ir.export_decomps import enables_autocast, export_gap_decompositions, inline_set_grad_hops
+from m2m.ir.indexing import fill_from_items
 
 _HOP_FIXPOINT_LIMIT = 8
 # Export errors that strict mode raises for valid inference programs (for example
@@ -189,6 +190,8 @@ def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:
         raise ValueError("a random draw that nothing reads was removed, so the other draws would differ from PyTorch's")
     _inline_grad_regions(prepared)
     _masked_copies_to_select(prepared)
+    fill_from_items(prepared.graph)
+    prepared.graph_module.recompile()
     return prepared
 
 
