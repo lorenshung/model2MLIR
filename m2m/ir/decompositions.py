@@ -2060,8 +2060,7 @@ def decompose_native_layer_norm(operands, meta, node_name):
     norm_shape = _fx_arg(meta, 1, None)
     k = len(norm_shape) if norm_shape is not None else 1
     eps = _fx_arg(meta, 4, 1e-5)
-    weight = operands[1] if len(operands) >= 2 and isinstance(operands[1].type, TensorType) else None
-    bias = operands[2] if len(operands) >= 3 and isinstance(operands[2].type, TensorType) else None
+    weight, bias = (meta["_fx_ssa_args"].get(i) for i in (2, 3))
     x = operands[0]
     in_shape = _shape_of(x)
     from m2m.ir.cpu_reduction import default_x86_bf16_layer_norm, has_default_x86_layer_norm_profile

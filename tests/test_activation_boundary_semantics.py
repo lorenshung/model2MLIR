@@ -73,7 +73,7 @@ def native_activation(tmp_path, model, array, optimization):
     pipeline = (
         "builtin.module(one-shot-bufferize{bufferize-function-boundaries},"
         "buffer-results-to-out-params{modify-public-functions},convert-linalg-to-loops,"
-        "expand-strided-metadata,lower-affine,convert-scf-to-cf,convert-math-to-libm,"
+        "expand-strided-metadata,lower-affine,convert-scf-to-cf,math-expand-ops{ops=rsqrt},convert-math-to-libm,"
         "convert-arith-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,"
         "convert-cf-to-llvm,reconcile-unrealized-casts)"
     )
