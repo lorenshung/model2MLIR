@@ -87,3 +87,17 @@ def test_variance_of_complex_elements(tmp_path):
         return variance, torch.view_as_real(mean), x.std(0)
 
     check(tmp_path, call, VALUES, F32)
+
+
+@FLOATS
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_log_softmax(tmp_path, dtype, dim):
+    x = VALUES * 2
+    x[0, 1, 2], x[2, 2, 0], x[3, 3, 3] = torch.inf, -torch.inf, torch.nan
+
+    def call(x):
+        x = x.to(dtype)
+        return F.log_softmax(x, dim).double(), F.log_softmax(x[0, 0, 0], 0).double()
+
+    # A half result is exact: ATen's last-dimension kernel rounds the sum and its logarithm to the half type.
+    assert_native(tmp_path, call, x, rtol=0 if dtype in (F16, BF16) else 1e-5, atol=0)

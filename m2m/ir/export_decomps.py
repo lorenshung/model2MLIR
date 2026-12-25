@@ -142,6 +142,20 @@ def _std(x, dim=None, *, correction=None, keepdim=False):
     return _std_mean(x, dim, correction=correction, keepdim=keepdim)[0]
 
 
+def _log_softmax(x, dim, half_to_float):
+    """ATen's last-dimension kernel stores the sum and its logarithm in the half type."""
+    if x.dim() == 0:
+        return _log_softmax(x.unsqueeze(0), 0, half_to_float).squeeze(0)
+    if not x.is_floating_point():  # only an empty tensor gets here
+        return x.clone()
+    if x.dtype not in _HALF or half_to_float or dim % x.dim() != x.dim() - 1:
+        return torch._decomp.decomposition_table[_aten._log_softmax.default](x, dim, half_to_float)
+    wide = x.float()
+    shifted = wide - wide.amax(dim, keepdim=True)
+    total = shifted.exp().sum(dim, keepdim=True).to(x.dtype)
+    return (shifted - total.float().log().to(x.dtype).float()).to(x.dtype)
+
+
 def _convolution_input_gradient(grad_output, input, weight, stride, padding, dilation, groups):
     filters = weight.reshape(groups, weight.size(0) // groups, -1)
     columns = filters.transpose(1, 2) @ grad_output.reshape(input.size(0), groups, filters.size(1), -1)
@@ -350,6 +364,7 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.var_mean.correction: _var_mean,
     _aten.std.correction: _std,
     _aten.std_mean.correction: _std_mean,
+    _aten._log_softmax.default: _log_softmax,
     **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
                                         _aten.permute_copy.default, _aten.unbind_copy.int]),
 }
