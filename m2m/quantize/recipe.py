@@ -258,7 +258,7 @@ def recipe_operators() -> dict[str, tuple[Any, ...]]:
     aten = torch.ops.aten
     return {
         CONTRACTION: (aten.conv1d.default, aten.conv2d.default, aten.conv3d.default, aten.linear.default,
-                      aten.matmul.default, aten.mm.default, aten.bmm.default),
+                      aten.matmul.default, aten.mm.default, aten.bmm.default, aten.addmm.default),
         ACTIVATION_CONTRACTION: (aten.matmul.default, aten.mm.default, aten.bmm.default),
         OPERAND_SUM: (aten.add.Tensor, aten.add_.Tensor),
         WINDOW_MEAN: (aten.adaptive_avg_pool2d.default, aten.avg_pool2d.default, aten.mean.dim),

@@ -101,12 +101,46 @@ def test_a_compiled_grouped_convolution_equals_the_rewrite(tmp_path, name):
     torch.testing.assert_close(torch.from_numpy(compiled), integer(values), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("bias_shape", [(7,), (5, 1), (5, 7)], ids=str)
+@pytest.mark.parametrize("factors", [{}, {"alpha": -0.5, "beta": 2}, {"alpha": 3, "beta": 0}], ids=str)
+def test_addmm_is_exact(factors, bias_shape):
+    x, channels = codes(5, 11), 7
+    site = Site(lambda x, w, b: torch.addmm(b, x, w, **factors), codes(11, 7, seed=1), channels, axis=1)
+    site.bias = torch.linspace(-3, 5, torch.Size(bias_shape).numel()).reshape(bias_shape)
+    exact = (x.double() @ site.weight.double()).float() * torch.tensor(X_SCALE) * site.scales
+    exact = exact * factors.get("alpha", 1)
+    check(site, x, exact + site.bias * factors.get("beta", 1) if factors.get("beta", 1) else exact)
+
+
 def test_a_transposed_convolution_is_refused_by_name():
     site = Site(lambda x, w, b: A.convolution(x, w, None, [2, 2], [0, 0], [1, 1], True, [0, 0], 1),
                 codes(6, 4, 3, 2), 6)
     x = codes(1, 6, 5, 7)
     _, receipt = integerize_pt2e(torch.export.export(site, (x,)).module(), (x,))
     assert "transposed convolution" in receipt["refusals"][0]["reason"]
+
+
+def test_int8_capture_quantizes_addmm_with_a_stored_weight():
+    pytest.importorskip("torchao")
+    from m2m.capture import quantize_program
+    from m2m.quantize import load_recipe
+    from m2m.workload import Program
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = nn.Linear(9, 11)
+            self.weight, self.bias = nn.Parameter(torch.randn(11, 7)), nn.Parameter(torch.randn(7))
+
+        def forward(self, x):
+            return torch.addmm(self.bias, torch.relu(self.first(x)), self.weight)
+
+    torch.manual_seed(0)
+    model, x = Net().eval(), (torch.randn(5, 9),)
+    integer, record, golden, _ = quantize_program(Program("net", model, x), load_recipe(None))
+    assert record["annotated"]["contraction"] == record["integerized"] == 2
+    assert F.cosine_similarity(torch.from_numpy(golden[0]).flatten(), model(*x).flatten(), 0) > 0.98
+    assert not m2m.convert(integer, x).opaque_calls
 
 
 class Layers(nn.Module):

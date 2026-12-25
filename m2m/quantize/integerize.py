@@ -27,7 +27,8 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
     supported; a scale along the reduction dimension cannot be factored out.
 
     A convolution has one to three spatial dimensions and any number of groups; each
-    group is one integer product. The ``conv2d`` counts cover every rank.
+    group is one integer product. The ``conv2d`` counts cover every rank, the
+    ``matmul`` counts ``addmm``.
     """
     import torch
     from torch.fx import GraphModule, Node
@@ -55,14 +56,14 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
         torch.ops.aten.matmul.default,
         torch.ops.aten.mm.default,
         torch.ops.aten.bmm.default,
+        torch.ops.aten.addmm.default,
     }
-    unsupported_contractions = {torch.ops.aten.addmm.default}
     refusals: list[dict[str, str]] = []
     precision_decisions: list[dict[str, str]] = []
     qparam_receipts: list[dict[str, Any]] = []
     quantized_by_kind = {
         kind: {"seen": 0, "integerized": 0, "remaining": 0}
-        for kind in ("linear", "conv2d", "matmul", "unsupported")
+        for kind in ("linear", "conv2d", "matmul")
     }
     counts = {
         "linear_seen": 0, "linear_integerized": 0,
@@ -172,31 +173,18 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
 
     graph = model.graph
     for node in list(graph.nodes):
-        if node.op != "call_function" or node.target not in ({linear} | convolutions | matmuls | unsupported_contractions):
+        if node.op != "call_function" or node.target not in ({linear} | convolutions | matmuls):
             continue
-        dequantized = [
-            isinstance(arg, Node) and arg.op == "call_function" and arg.target in dequants
-            for arg in node.args
-        ]
+        addmm = node.target == torch.ops.aten.addmm.default
+        operands = node.args[1:3] if addmm else node.args[:2]
         # A contraction is a quantized PT2E site only when both operands are dequantize
         # operations, the rule the independent integer reference counts by. A float
         # contraction that reads one shared dequantize (an attention product left in
         # floating point beside a quantized sibling) is a floating-point island.
-        quantized = len(dequantized) >= 2 and all(dequantized[:2])
-        if node.target in unsupported_contractions:
-            quantized = any(dequantized)  # never let an unverified rewrite pass as float
+        quantized = len(operands) == 2 and all(
+            isinstance(arg, Node) and arg.op == "call_function" and arg.target in dequants for arg in operands)
         if quantized:
             counts["quantized_contractions_seen"] += 1
-        if node.target in unsupported_contractions:
-            if quantized:
-                quantized_by_kind["unsupported"]["seen"] += 1
-                precision_decisions.append({"kind": "unsupported", "node": node.name,
-                                            "decision": "unresolved", "reason": "no verified integer rewrite"})
-                refusals.append({
-                    "kind": str(node.target), "node": node.name,
-                    "reason": "PT2E Q/DQ contraction has no verified integer rewrite",
-                })
-            continue
         kind = "linear" if node.target == linear else "conv2d" if node.target in convolutions else "matmul"
         counts[f"{kind}_seen"] += 1
         if not quantized:
@@ -207,16 +195,18 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
         decision = {"kind": kind, "node": node.name, "decision": "unresolved"}
         precision_decisions.append(decision)
         try:
-            if len(node.args) < 2:
-                raise ValueError(f"{kind} has fewer than two operands")
-            activation, activation_scale, activation_axis, activation_qparams = _quant_operand(node.args[0])
-            weight, weight_scale, weight_axis, weight_qparams = _quant_operand(node.args[1])
+            activation, activation_scale, activation_axis, activation_qparams = _quant_operand(operands[0])
+            weight, weight_scale, weight_axis, weight_qparams = _quant_operand(operands[1])
             if activation_axis is not None:
                 raise ValueError("activation per-channel scaling has no verified integer layout; requires per-tensor activation")
-            activation_shape = _shape(node.args[0])
-            weight_shape = _shape(node.args[1])
+            activation_shape = _shape(operands[0])
+            weight_shape = _shape(operands[1])
             result_shape = _shape(node)
-            bias = (node.args[2] if len(node.args) > 2 else node.kwargs.get("bias")) if kind != "matmul" else None
+            alpha, beta = (node.kwargs.get(name, 1) if addmm else 1 for name in ("alpha", "beta"))
+            if addmm:
+                bias = node.args[0] if beta != 0 else None  # a zero beta drops even a NaN
+            else:
+                bias = (node.args[2] if len(node.args) > 2 else node.kwargs.get("bias")) if kind != "matmul" else None
             if kind == "linear":
                 if (
                     len(activation_shape) < 2
@@ -365,6 +355,8 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                 # dequantize explicitly returns f32 even when its scales are f64.
                 value = graph.call_function(torch.ops.aten._to_copy.default, args=(value,),
                                             kwargs={"dtype": torch.float32})
+            if alpha != 1:
+                value = graph.call_function(torch.ops.aten.mul.Tensor, args=(value, alpha))
             if kind == "linear":
                 value = graph.call_function(torch.ops.aten.reshape.default, args=(value, list(result_shape)))
             elif kind == "conv2d":
@@ -374,6 +366,8 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
             if bias is not None:
                 if kind == "conv2d":
                     bias = graph.call_function(torch.ops.aten.reshape.default, args=(bias, [1, cout, *[1] * rank]))
+                elif beta != 1:
+                    bias = graph.call_function(torch.ops.aten.mul.Tensor, args=(bias, beta))
                 value = graph.call_function(torch.ops.aten.add.Tensor, args=(value, bias))
             if kind == "conv2d" and not batched:
                 value = graph.call_function(torch.ops.aten.squeeze.dim, args=(value, 0))
@@ -388,7 +382,7 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
         # names remain a human-readable debug label, never identity evidence.
         custom = dict(node.meta.get("custom") or {})
         origins = set(custom.get("m2m_lineage") or ())
-        for operand in node.args[:2]:
+        for operand in operands:
             if isinstance(operand, Node):
                 origins.update((operand.meta.get("custom") or {}).get("m2m_lineage") or ())
         if origins:

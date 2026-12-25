@@ -230,6 +230,7 @@ def run_pt2e_integer_reference(
         torch.ops.aten.matmul.default,
         torch.ops.aten.mm.default,
         torch.ops.aten.bmm.default,
+        torch.ops.aten.addmm.default,
     )
     dequant_tensor = torch.ops.quantized_decomposed.dequantize_per_tensor.default
     dequant_channel = torch.ops.quantized_decomposed.dequantize_per_channel.default
@@ -353,27 +354,32 @@ def run_pt2e_integer_reference(
             # direct PT2E dequantize nodes.  An attention matmul over the
             # results of integerized linears (often reshaped/transposed) is a
             # floating-point contraction, not another int8 contraction.
-            if len(node.args) < 2 or not all(
+            addmm = node.target == torch.ops.aten.addmm.default
+            operands = node.args[1:3] if addmm else node.args[:2]
+            if len(operands) < 2 or not all(
                 isinstance(operand, Node)
                 and operand.op == "call_function"
                 and operand.target in (dequant_tensor, dequant_channel)
-                for operand in node.args[:2]
+                for operand in operands
             ):
                 return super().run_node(node)
             # Integerization preserves non-f32 Q/DQ contractions in their
             # source floating precision: dequantize first, then contract.
             # Reassociating either BF16/FP16 operand into i32 changes rounding.
-            precisions = tuple(self.dequant_precision(operand) for operand in node.args[:2])
+            precisions = tuple(self.dequant_precision(operand) for operand in operands)
             if any(dtype != torch.float32 for dtype in precisions):
                 return super().run_node(node)
 
             args, kwargs = self.fetch_args_kwargs_from_env(node)
-            output_axis = args[1].ndim - 1 if node.target in matmuls else 0
-            qx, sx, zx, _ = self.qparams(node.args[0], weight_axis=None)
-            qw, sw, zw, weight_channel = self.qparams(node.args[1], weight_axis=output_axis)
+            output_axis = self.value(operands[1]).ndim - 1 if node.target in matmuls else 0
+            qx, sx, zx, _ = self.qparams(operands[0], weight_axis=None)
+            qw, sw, zw, weight_channel = self.qparams(operands[1], weight_axis=output_axis)
             xq = self.centered(qx, zx, channel_axis=None)
             wq = self.centered(qw, 0 if zw is None else zw, channel_axis=weight_channel)
-            bias = args[2] if len(args) > 2 else kwargs.get("bias")
+            if node.target in matmuls:
+                bias = args[0] if addmm and kwargs.get("beta", 1) != 0 else None
+            else:
+                bias = args[2] if len(args) > 2 else kwargs.get("bias")
 
             if node.target == linear:
                 if xq.ndim < 2 or wq.ndim != 2 or xq.shape[-1] != wq.shape[-1]:
@@ -409,13 +415,17 @@ def run_pt2e_integer_reference(
                 out = out * torch.as_tensor(sw, device=acc.device)
                 if weight_channel is not None:
                     out = out.to(torch.float32)
+                if addmm:
+                    out = out * kwargs.get("alpha", 1)
+                if bias is not None:
+                    out = out + bias * kwargs.get("beta", 1)
                 maximum = 0
                 for index in range(math.prod(xq.shape[:-2])):
                     left = xq.reshape(-1, *xq.shape[-2:])[index]
                     right = wq.reshape(-1, *wq.shape[-2:])[index].transpose(0, 1)
                     maximum = max(maximum, _max_partial_sum(left, right))
                 self.record(node, "matmul", xq, wq, maximum,
-                            reduction_k=int(xq.shape[-1]), reduction_order="k_ascending", bias=None)
+                            reduction_k=int(xq.shape[-1]), reduction_order="k_ascending", bias=bias)
                 self.matmul_count += 1
                 return out
 
