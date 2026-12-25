@@ -69,6 +69,7 @@ from m2m.ir.decompositions import (
     DECOMPOSITION_TABLE,
     DecompFn,
     reset_region_counters,
+    without_empty_slices,
 )
 
 
@@ -959,6 +960,7 @@ class FXImporter:
                             raise ValueError(f"Out-of-tree decomposition {target_str} has a conflicting primary result")
                         if len(actual) == 1 and result.result is None:
                             result.result = actual[0]
+                    without_empty_slices(result)
                     verify_err = None
                     try:
                         for op in result.ops:

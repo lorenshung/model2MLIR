@@ -1048,7 +1048,7 @@ def decompose_permute(
         elem = operand_type.element_type
         result_type = TensorType(elem, result_shape)
         empty = _make_empty(result_type)
-        perm = DenseArrayBase.from_list(i64, [int(d) for d in dims])
+        perm = DenseArrayBase.from_list(i64, [int(d) % len(dims) for d in dims])
         transpose = _storage_transpose(
             input=operands[0], init=empty.results[0], permutation=perm, result=result_type
         )
@@ -1503,6 +1503,25 @@ def _integer_product_input(value):
         copied, moved = _move_again(move, moved)
         ops += copied
     return ops, moved, type(extension)
+
+
+def without_empty_slices(result):
+    """Drop the slices that move no element. MLIR has no legal offset at the end of an axis, or on an empty one."""
+    kept, replaced = [], {}
+    for op in result.ops:
+        moved = {"tensor.extract_slice": op.results, "tensor.insert_slice": op.operands}.get(op.name)
+        if not moved or 0 not in moved[0].type.get_shape():
+            kept.append(op)
+            continue
+        value = op.operands[1] if op.name == "tensor.insert_slice" else _make_empty(op.results[0].type).results[0]
+        if op.name == "tensor.extract_slice":
+            kept.append(value.owner)
+        op.results[0].replace_all_uses_with(value)
+        replaced[op.results[0]] = value
+        op.drop_all_references()
+    result.ops = kept
+    result.result = replaced.get(result.result, result.result)
+    result.results = [replaced.get(value, value) for value in result.results] if result.results else result.results
 
 
 def _elementwise_copy(owner):
@@ -2283,7 +2302,10 @@ def decompose_copy(operands, meta, node_name):
     """aten.copy.default(self, src) -> broadcast src to self's shape (family: copy)."""
     if len(operands) >= 2:
         src = operands[1]
-        real = _pointwise([src], meta, lambda args, oe: ([], args[0]), family="copy")
+        source = getattr(_fx_arg(meta, 1), "meta", {}).get("val")
+        unsigned = str(getattr(source, "dtype", "")) == "torch.uint8"
+        real = _pointwise([src], meta, lambda args, oe: _cast_scalar_arg(args[0], oe, source_unsigned=unsigned),
+                          family="copy")
         if real is not None:
             return real
     return _opaque_decomp("aten_copy", operands[:1], meta, "copy", pattern_hint="copy")
