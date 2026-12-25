@@ -821,11 +821,8 @@ class FXImporter:
             # producer was decomposed to a single-tensor representative
             # (the primary output, index 0), so:
             # - ``getitem(_, 0)`` → resolve to the producer's tensor.
-            # - ``getitem(_, k)`` for ``k > 0`` → drop the node entirely
-            #   (auxiliary outputs that user code typically doesn't
-            #   reference; if anything DOES reference them, it'll fail
-            #   loudly downstream — preferable to emitting an opaque
-            #   ``<built-in function getitem>`` op no provider can match).
+            # - ``getitem(_, k)`` for ``k > 0`` → drop the node, or refuse the
+            #   program if anything reads it. An opaque producer is refused as such.
             # Acceptance per REQ-020: ``<built-in function getitem>``
             # never appears in payload.mlir.
             # Multi-output ops (split/unbind): getitem(node, i) -> the i-th real output.
@@ -860,9 +857,9 @@ class FXImporter:
                         )
                     )
                 else:
-                    # Drop the auxiliary getitem; no IR emission, no
-                    # value_map entry. Consumers that reference this
-                    # node will surface as missing operands downstream.
+                    if node.users and not isinstance(value_map[node.args[0].name].owner, CallOp):
+                        raise ValueError(f"result {idx} of {node.args[0].target} is read, "
+                                         "but only its first result is lowered")
                     self.diagnostics.append(
                         ImportDiagnostic(
                             fx_node=node.name,

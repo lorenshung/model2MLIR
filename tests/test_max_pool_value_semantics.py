@@ -64,9 +64,9 @@ def test_pool_values_only_tuple_consumer_is_supported():
 def test_live_pool_indices_refuse_instead_of_dropping_output():
     inp = torch.zeros((1, 1, 2, 2), dtype=torch.float32)
     for model in (_PoolValuesAndIndices(), _PoolWithConsumedIndices(), _PoolIndicesOnly()):
-        # Live indices are refused, either directly or at the integer cast that consumes them.
+        # Live indices are refused by name.
         with pytest.raises((m2m.ConversionError, ValueError),
-                           match="live max_pool2d indices|actual FX integer source dtype"):
+                           match="live max_pool2d indices|result 1 of aten.max_pool2d_with_indices"):
             m2m.convert(model, (inp,))
 
 
