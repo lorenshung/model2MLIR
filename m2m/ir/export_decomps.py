@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 
+from m2m.ir.scalar_decomps import SCALAR_DECOMPOSITIONS
+
 _aten = torch.ops.aten
 _HALF = (torch.float16, torch.bfloat16)
 
@@ -382,6 +384,7 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.native_group_norm.default: _native_group_norm,
     **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
                                         _aten.permute_copy.default, _aten.unbind_copy.int]),
+    **SCALAR_DECOMPOSITIONS,
 }
 
 
