@@ -137,6 +137,10 @@ def _convolution_backward(grad_output, input, weight, bias_sizes, stride, paddin
     return grad_input, grad_weight, grad_bias
 
 
+def enables_autocast(node) -> bool:
+    return node.target is torch.ops.higher_order.wrap_with_autocast and bool(node.args[2])
+
+
 def inline_set_grad_hops(gm, *, graph_signature=None) -> bool:
     """Flatten ALL ``wrap_with_*`` higher-order ops (torch.no_grad / torch.autocast regions,
     arbitrarily nested) by recursively rebuilding the FX graph.
@@ -149,6 +153,7 @@ def inline_set_grad_hops(gm, *, graph_signature=None) -> bool:
     HOP's subgraph inline (recursively) with its placeholders bound to the HOP's operands.
     get_attr'd attributes (tensor constants + nested submodules) are transferred to ``gm``.
     Returns True if any HOP was flattened. One call fully flattens (recursion handles nesting).
+    An enabled autocast region is refused, because its body does not say which operands it casts.
     When ``gm`` belongs to an ExportedProgram, pass its graph_signature so named
     arguments follow the actual value substitutions. Output order, kinds, targets,
     aliases and literal values are retained; no stale-name verifier bypass occurs.
@@ -212,6 +217,8 @@ def inline_set_grad_hops(gm, *, graph_signature=None) -> bool:
                 local_env[sn] = ga
                 continue
             if sn.op == "call_function":
+                if enables_autocast(sn):
+                    raise ValueError(f"cannot inline the enabled autocast region {sn.name}: its casts would be lost")
                 # getitem on a HOP's output list
                 if (sn.target is operator.getitem and isinstance(sn.args[0], fx.Node)
                         and isinstance(local_env.get(sn.args[0]), list)):
