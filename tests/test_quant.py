@@ -293,6 +293,32 @@ def test_pt2e_conv_integerization_preserves_window_scales_and_bias():
     assert 'prov.aten = "aten._int_mm.default"' in lowered.mlir_text
 
 
+def test_a_reduction_after_an_integer_convolution_rounds_as_after_the_source():
+    """PyTorch adds in storage order, so the rewrite must return the storage its source returns."""
+    from m2m.quantize.integer_reference import run_pt2e_integer_reference
+    from m2m.quantize.integerize import integerize_pt2e
+
+    class Norm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.randint(-128, 128, (4, 3, 5, 5), dtype=torch.int8))
+
+        def forward(self, x):
+            dequantize = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+            weight = dequantize(self.weight, 0.0137, 0, -128, 127, torch.int8)
+            y = torch.conv2d(dequantize(x, 0.0271, 0, -128, 127, torch.int8), weight)
+            return y / y.pow(2).sum().sqrt()
+
+    for seed in range(8):
+        torch.manual_seed(seed)
+        inputs = (torch.randint(-128, 128, (2, 3, 11, 9), dtype=torch.int8),)
+        captured = torch.export.export(Norm().eval(), inputs).module()
+        reference = run_pt2e_integer_reference(captured, inputs, expected_contractions=1)
+        rewritten, receipt = integerize_pt2e(captured, inputs)
+        assert receipt["refusals"] == []
+        torch.testing.assert_close(rewritten(*inputs), reference.output, atol=0, rtol=0)
+
+
 def test_pt2e_grouped_conv_is_explicitly_refused():
     from m2m.quantize.integerize import integerize_pt2e
 

@@ -356,6 +356,11 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                 if kind == "conv2d":
                     bias = graph.call_function(torch.ops.aten.reshape.default, args=(bias, [1, cout, 1, 1]))
                 value = graph.call_function(torch.ops.aten.add.Tensor, args=(value, bias))
+            if kind == "conv2d":
+                # The source convolution returns row-major storage, not a permuted view. PyTorch adds
+                # in storage order, so a later full reduction would round differently.
+                value = graph.call_function(torch.ops.aten.clone.default, args=(value,),
+                                            kwargs={"memory_format": torch.contiguous_format})
         value.meta["pt2e_integerized_from"] = node.name
         # Every generated operation has an exact rewritten source consumer.
         # Preserve its carried source identities through the subsequent export;
