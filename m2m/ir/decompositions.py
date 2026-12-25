@@ -702,9 +702,9 @@ def _binary_elementwise(operands, meta, op_name, scalar_build):
     elem = _element_type_from_meta(meta)
     result_elem = elem
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
-    # Framework mul/div keep a Python scalar, or a 0-D second operand, at opmath precision.
+    # Framework mul/div keep a Python scalar, or a 0-D second operand of a half tensor, at opmath precision.
     # Add/sub instead round the scalar to the tensor dtype before arithmetic.
-    if ((len(operands) == 1 or _shape_of(operands[1]) == []) and op_name in {"mul", "div"}
+    if ((len(operands) == 1 or _shape_of(operands[1]) == [] and _t_elem(operands[0]) == elem) and op_name in {"mul", "div"}
             and isinstance(elem, (BFloat16Type, Float16Type))):
         elem = f32
     result_type = TensorType(elem, out_shape)

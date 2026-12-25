@@ -82,6 +82,12 @@ def test_mixed_types(tmp_path):
     assert_native(tmp_path, call, torch.cartesian_prod(torch.arange(-128, 128, 15), DIVISORS).to(torch.int8))
 
 
+def test_a_scalar_tensor_divisor_wraps_to_the_result_type(tmp_path):
+    assert_native(tmp_path, lambda x: [torch.remainder(x[:4].to(torch.int8), x[4] | 8).int(),
+                                       torch.remainder(x[:4].int(), x[5] | 512).long()],
+                  torch.tensor([7, -7, 100, 0, 200, 3000000000]))
+
+
 def test_unsigned_operands(tmp_path):
     def call(x):
         return [v.int() for v in (x | x.flip(0), x | 5, x ^ 130, x.sign(), torch.logical_or(x, x.flip(0)),

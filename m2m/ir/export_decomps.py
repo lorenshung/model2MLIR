@@ -121,8 +121,10 @@ def _moments(x, dim, correction, keepdim):
     if dims:
         squares = squares.sum(dims, keepdim)
         mean = mean if keepdim else mean.squeeze(dims)
-    # ATen updates its mean one element at a time, so an infinite element followed by any other gives NaN.
-    mean = torch.where(squares != squares, squares, mean)
+        # ATen updates its mean one element at a time, so an infinite element followed by any other gives NaN.
+        position = torch.arange(count).reshape([x.size(d) if d in dims else 1 for d in range(x.dim())])
+        spoiled = torch.where(position < count - 1, wide - wide, 0).sum(dims, keepdim)
+        mean = torch.where(spoiled != spoiled, spoiled, mean)
     freedom = max(count - (1 if correction is None else correction), 0) if count else 0
     return squares / freedom, mean.to(x.dtype)
 

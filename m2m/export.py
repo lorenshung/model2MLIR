@@ -172,7 +172,9 @@ def _masked_copies_to_select(exported: Any) -> int:
 def _draws(exported: Any) -> int:
     """The calls that take numbers from PyTorch's generator. A dropout outside training takes none."""
     return sum(torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ())
-               and not ("dropout" in str(node.target) and node.args[2:3] == (False,)) for node in exported.graph.nodes)
+               and not ("dropout" in str(node.target) and node.args[2:3] == (False,))
+               for module in exported.graph_module.modules() if isinstance(module, torch.fx.GraphModule)
+               for node in module.graph.nodes)
 
 
 def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:

@@ -306,8 +306,8 @@ def lower_prod(operands, meta, node_name):
     from xdsl.dialects.builtin import IntegerType
 
     from m2m.ir.decompositions import (
-        _cast_tensor, _element_type_from_meta, _fx_arg, _keepdim_reshape, _opaque_decomp, _opmath, _reads_unsigned,
-        _reduce, _region_result, _shape_of, _static_shape,
+        _cast_tensor, _element_type_from_meta, _fx_arg, _keepdim_reshape, _opaque_decomp, _reads_unsigned, _reduce,
+        _region_result, _shape_of, _static_shape,
     )
 
     (x,) = operands
@@ -317,13 +317,10 @@ def lower_prod(operands, meta, node_name):
     out_elem = _element_type_from_meta(meta)
     ops, x = _cast_tensor(x, shape, out_elem, source_unsigned=_reads_unsigned(meta, 0))
     if shape:
-        elem = _opmath(out_elem)
-        widen, x = _cast_tensor(x, shape, elem)
         dim = _fx_arg(meta, 1)
         reduce, x, reduced = _reduce(x, shape, range(len(shape)) if dim is None else [dim], 1,
-                                     MuliOp if isinstance(elem, IntegerType) else MulfOp, elem)
-        narrow, x = _cast_tensor(x, reduced, out_elem)
-        ops = [*ops, *widen, *reduce, *narrow]
+                                     MuliOp if isinstance(out_elem, IntegerType) else MulfOp, out_elem)
+        ops = [*ops, *reduce]
         x = _keepdim_reshape(ops, x, reduced, _static_shape(meta["val"].shape), out_elem)
     return _region_result(ops, x, "reduce_prod")
 

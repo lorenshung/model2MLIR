@@ -28,6 +28,7 @@ def _logical_or(x, y):
 
 def _remainder(x, y):
     """``fmod``, moved into the divisor's sign. An exact zero keeps the dividend's sign."""
+    y = y.to(torch.result_type(x, y))
     rest = torch.fmod(x, y)
     return torch.where((rest != 0) & ((rest < 0) ^ (y < 0)), rest + y, rest)
 

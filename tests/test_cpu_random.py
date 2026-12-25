@@ -59,6 +59,13 @@ def _unread(x):
     return (torch.rand(3),)
 
 
+def _unread_in_autocast(x):
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        torch.rand(3)
+        y = x @ x.mT
+    return y.float().sum() + torch.rand(3)
+
+
 def _in_a_loop(x):
     return torch.while_loop(lambda i, y: i < 3, lambda i, y: (i + 1, y + torch.rand(2, 5)), (torch.tensor(0), x))
 
@@ -71,6 +78,7 @@ def _in_a_loop(x):
     (lambda x: aten.native_dropout(x[:0], 0.5, True), "not lowered for an empty input"),
     (lambda x: aten.native_dropout(x.mT, 0.5, True), "only for a contiguous input"),
     (_unread, "a random draw that nothing reads was removed"),
+    (_unread_in_autocast, "a random draw that nothing reads was removed"),
 ])
 def test_what_would_not_give_pytorchs_draws_is_refused_by_name(fn, reason):
     with pytest.raises(ValueError, match=reason):

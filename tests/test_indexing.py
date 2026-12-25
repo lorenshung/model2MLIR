@@ -105,8 +105,12 @@ def test_positions_match_framework(tmp_path, name, dtype):
 @pytest.mark.parametrize("name", ["scatter_src", "index_put", "masked_scatter", "sort", "prod"])
 def test_half_types_match_framework(tmp_path, name, dtype):
     x = torch.nan_to_num(sample((3, 4, 5), F32) / 32, posinf=1.0)
-    assert_native(tmp_path, lambda x: [result.float() for result in CASES[name](x.to(dtype))], x,
-                  **({"rtol": 4 * torch.finfo(dtype).eps} if name == "prod" else {}))
+    assert_native(tmp_path, lambda x: [result.float() for result in CASES[name](x.to(dtype))], x)
+
+
+def test_a_half_product_overflows_as_it_goes(tmp_path):
+    x = torch.tensor([[300, 300, 0.01, 1], [1e-5, 1e-5, 60000, 60000]])
+    assert_native(tmp_path, lambda x: [x.half().prod(1).float(), x.half().prod().float()], x)
 
 
 @pytest.mark.parametrize("padding, by_frequency", [(-1, False), (1, False), (2, True)])

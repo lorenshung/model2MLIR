@@ -81,6 +81,14 @@ def test_variance_of_infinite_equal_single_and_no_elements(tmp_path):
                                *torch.var_mean(x[:0], 0, correction=-2)), x, F32)
 
 
+def test_an_infinite_last_element_does_not_spoil_the_mean(tmp_path):
+    x = torch.arange(36, dtype=F32).reshape(3, 3, 4)
+    x[0, 2, 3] = x[1, 1, 3] = -torch.inf
+    x[2, 2, 3] = torch.inf
+    check(tmp_path, lambda x: [torch.var_mean(x, dims)[1] for dims in (0, 1, 2, (1, 2), (0, 2), None)]
+          + [torch.std_mean(x[2, 2, 3])[1]], x, F32)
+
+
 def test_variance_of_complex_elements(tmp_path):
     def call(x):
         x = torch.view_as_complex(x.reshape(4, 15, 2))
