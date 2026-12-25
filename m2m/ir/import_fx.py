@@ -117,7 +117,7 @@ _reg("attention", "sdpa")
 _reg("layout", "view", "reshape", "unsqueeze", "squeeze", "flatten", "permute",
      "transpose", "expand", "slice", "select", "slice_scatter", "split", "repeat",
      "pad", "flip", "diagonal", "unfold", "as_strided")
-_reg("pool", "max_pool2d", "avg_pool", "col2im")
+_reg("pool", "max_pool", "max_pool2d", "avg_pool", "col2im")
 _reg("concat", "cat", "concat")
 _reg("gather_scatter", "gather", "embedding", "embedding_lookup", "index_gather",
      "mask_gather", "index_put", "mask_scatter", "scatter", "nonzero")
@@ -755,28 +755,6 @@ class FXImporter:
                           and (dtype is None or known_type.element_type == _torch_dtype_to_xdsl(dtype)))
                 if proven:
                     continue
-            if target_str == "aten.max_pool2d_with_indices.default":
-                # This decomposition emits only the value tensor. Torch export
-                # represents even value-only pooling as a tuple op followed by
-                # getitem(_, 0); its indices result may be omitted ONLY when
-                # that result is dead. A live getitem(_, 1), or a direct tuple
-                # consumer, must not silently become a value-only function.
-                for user in node.users:
-                    pool_getitem = (
-                        user.op == "call_function"
-                        and user.target is operator.getitem
-                        and len(user.args) == 2
-                        and not user.kwargs
-                        and user.args[0] is node
-                    )
-                    if pool_getitem and (user.args[1] == 0 or (user.args[1] == 1 and not user.users)):
-                        continue
-                    self.diagnostics.append(ImportDiagnostic(
-                        fx_node=node.name,
-                        level="error",
-                        message="live max_pool2d indices are unsupported by the value-only decomposition",
-                    ))
-                    break
             # P21: lower a torch.while_loop HOP to scf.for (loop-preserving capture). Additive — only
             # fires for while_loop nodes; on any failure falls through (no loop emitted) without affecting
             # the existing per-node path below.

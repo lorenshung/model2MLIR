@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from m2m.ir import indexing
+from m2m.ir import indexing, pooling
 from m2m.ir.scalar_decomps import SCALAR_DECOMPOSITIONS
 
 _aten = torch.ops.aten
@@ -387,6 +387,7 @@ _GAP_DECOMPS: dict[Any, Any] = {
                                         _aten.permute_copy.default, _aten.unbind_copy.int]),
     **SCALAR_DECOMPOSITIONS,
     **indexing.DECOMPOSITIONS,
+    **pooling.DECOMPOSITIONS,
 }
 
 

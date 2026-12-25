@@ -32,7 +32,7 @@ from xdsl.dialects.math import Atan2Op
 from xdsl.dialects.tensor import EmptyOp
 from xdsl.ir import Operation, SSAValue
 
-from m2m.ir import indexing
+from m2m.ir import cpu_random, indexing, pooling
 from m2m.ir.float_storage import lower_decode, lower_encode
 
 _CONV_LOWERINGS = ("auto", "direct", "grouped_direct", "im2col")
@@ -8366,7 +8366,8 @@ for _k in ("eq", "ne", "lt", "le", "gt", "ge"):
 for _view, _overload in (("detach", "default"), ("select", "int"), ("slice", "Tensor"), ("split", "Tensor"),
                          ("view", "default"), ("view", "dtype")):
     DECOMPOSITION_TABLE[f"aten.{_view}_copy.{_overload}"] = DECOMPOSITION_TABLE[f"aten.{_view}.{_overload}"]
-DECOMPOSITION_TABLE.update(indexing.LOWERINGS)
+for _lowerings in (cpu_random.RANDOM, indexing.LOWERINGS, pooling.LOWERINGS):
+    DECOMPOSITION_TABLE.update(_lowerings)
 
 
 def _fmod_build(args, out_elem):
@@ -8407,10 +8408,6 @@ DECOMPOSITION_TABLE.update({
     "aten.bitwise_or.Tensor": partial(decompose_bitwise_xor, op_name="OrIOp", hint="bitwise_or"),
     "aten.fmod.Tensor": _make_signed_binary("fmod", _fmod_build),
 })
-
-from m2m.ir.cpu_random import RANDOM  # noqa: E402
-
-DECOMPOSITION_TABLE.update(RANDOM)
 
 
 __all__ = [
