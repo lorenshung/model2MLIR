@@ -1,0 +1,146 @@
+"""Integer rewrites of quantized contractions against exact PyTorch arithmetic on the same codes."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+import torch.ao.quantization.fx._decomposed  # noqa: F401 -- registers portable PT2E ops
+from torch import nn
+from torch.ao.quantization import allow_exported_model_train_eval
+
+import m2m
+from m2m.quantize.integer_reference import run_pt2e_integer_reference
+from m2m.quantize.integerize import integerize_pt2e
+from tests.test_activation_boundary_semantics import native_activation
+
+A = torch.ops.aten
+Q = torch.ops.quantized_decomposed
+I8 = (-128, 127, torch.int8)
+X_SCALE = 0.03
+
+
+def codes(*shape, seed=0):
+    return torch.randint(-128, 128, shape, generator=torch.Generator().manual_seed(seed), dtype=torch.int8)
+
+
+class Site(nn.Module):
+    """``contract`` of an activation and a stored weight with one scale per output channel."""
+
+    def __init__(self, contract, weight, channels, axis=0):
+        super().__init__()
+        self.contract, self.axis = contract, axis
+        self.register_buffer("weight", weight)
+        self.register_buffer("scales", torch.linspace(0.004, 0.02, channels))
+        self.register_buffer("zeros", torch.zeros(channels, dtype=torch.int64))
+        self.register_buffer("bias", torch.linspace(-3, 5, channels))
+
+    def forward(self, x):
+        return self.contract(Q.dequantize_per_tensor(x, X_SCALE, 0, *I8),
+                             Q.dequantize_per_channel(self.weight, self.scales, self.zeros, self.axis, *I8), self.bias)
+
+
+def check(site, x, exact):
+    """The rewrite and the reference equal ``exact`` in every bit, and the rewrite imports."""
+    graph = torch.export.export(site, (x,)).module()
+    reference = run_pt2e_integer_reference(graph, (x,), expected_contractions=1).output
+    torch.testing.assert_close(reference, graph(x), atol=1e-3, rtol=1e-5)
+    integer, receipt = integerize_pt2e(graph, (x,))
+    assert receipt["refusals"] == [] and receipt["remaining_dequant_count"] == 0
+    torch.testing.assert_close(reference, exact, atol=0, rtol=0)
+    torch.testing.assert_close(integer(x), exact, atol=0, rtol=0)
+    allow_exported_model_train_eval(integer)
+    assert not m2m.convert(integer, (x,)).opaque_calls
+    return receipt
+
+
+# No two extents are equal, and each group has more than one input channel except in the depthwise case.
+CONVOLUTIONS = {
+    "1d": (F.conv1d, (2, 6, 17), (4, 6, 3), dict(stride=2, padding=1, dilation=2)),
+    "1d_grouped": (F.conv1d, (2, 6, 17), (9, 2, 5), dict(stride=2, padding=3, groups=3)),
+    "1d_unbatched": (F.conv1d, (6, 17), (9, 2, 5), dict(padding=1, groups=3)),
+    "2d_grouped": (F.conv2d, (2, 6, 11, 8), (9, 2, 3, 4), dict(stride=(2, 1), padding=(0, 2), dilation=(1, 2), groups=3)),
+    "2d_depthwise": (F.conv2d, (2, 5, 11, 8), (10, 1, 3, 4), dict(stride=(1, 2), padding=(2, 1), groups=5)),
+    "2d_pointwise_grouped": (F.conv2d, (1, 6, 5, 7), (8, 3, 1, 1), dict(groups=2)),
+    "2d_unbatched": (F.conv2d, (6, 11, 8), (4, 3, 3, 2), dict(groups=2)),
+    "3d": (F.conv3d, (1, 3, 5, 8, 7), (4, 3, 2, 3, 1), dict(stride=(1, 2, 3), padding=(1, 0, 2))),
+    "3d_grouped": (F.conv3d, (2, 4, 5, 8, 7), (6, 2, 2, 3, 4), dict(padding=(1, 0, 2), dilation=(2, 1, 1), groups=2)),
+    "any_rank": (lambda x, w, b, groups: A.convolution(x, w, b, [2, 1], [1, 0], [1, 2], False, [0, 0], groups),
+                 (2, 6, 11, 8), (9, 2, 3, 4), dict(groups=3)),
+}
+
+
+@pytest.mark.parametrize("name", CONVOLUTIONS)
+def test_a_convolution_of_any_rank_and_groups_is_exact(name):
+    convolve, x_shape, w_shape, options = CONVOLUTIONS[name]
+    x, channels = codes(*x_shape), w_shape[0]
+    site = Site(lambda x, w, b: convolve(x, w, b, **options), codes(*w_shape, seed=1), channels)
+    spatial = [1] * (len(w_shape) - 2)
+    exact = convolve(x.double(), site.weight.double(), None, **options).float() * torch.tensor(X_SCALE)
+    exact = exact * site.scales.reshape(-1, *spatial) + site.bias.reshape(-1, *spatial)
+    receipt = check(site, x, exact)
+    assert receipt["integer_mm_emitted"] == options.get("groups", 1)
+
+
+@pytest.mark.parametrize("name", ["1d_grouped", "2d_grouped", "2d_depthwise", "3d_grouped"])
+def test_a_compiled_grouped_convolution_equals_the_rewrite(tmp_path, name):
+    convolve, x_shape, w_shape, options = CONVOLUTIONS[name]
+    split = torch.Size(x_shape).numel()
+
+    def forward(values):  # the activation and the weight share the one argument of the native harness
+        x, w = values[:split].reshape(x_shape), values[split:].reshape(w_shape)
+        return convolve(Q.dequantize_per_tensor(x, X_SCALE, 0, *I8), Q.dequantize_per_tensor(w, 0.01, 0, *I8), **options)
+
+    class Convolution(nn.Module):
+        def forward(self, values):
+            return forward(values)
+
+    values = codes(split + torch.Size(w_shape).numel())
+    integer, receipt = integerize_pt2e(torch.export.export(Convolution(), (values,)).module(), (values,))
+    assert receipt["refusals"] == []
+    allow_exported_model_train_eval(integer)
+    compiled = native_activation(tmp_path, integer, values.numpy(), "-O2")
+    torch.testing.assert_close(torch.from_numpy(compiled), integer(values), atol=0, rtol=0)
+
+
+def test_a_transposed_convolution_is_refused_by_name():
+    site = Site(lambda x, w, b: A.convolution(x, w, None, [2, 2], [0, 0], [1, 1], True, [0, 0], 1),
+                codes(6, 4, 3, 2), 6)
+    x = codes(1, 6, 5, 7)
+    _, receipt = integerize_pt2e(torch.export.export(site, (x,)).module(), (x,))
+    assert "transposed convolution" in receipt["refusals"][0]["reason"]
+
+
+class Layers(nn.Module):
+    def __init__(self, *layers):
+        super().__init__()
+        self.layers = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.layers(x)
+
+
+@pytest.mark.parametrize("recipe", ["default", "epilogue"])
+@pytest.mark.parametrize("layers, shape", [
+    ((nn.Conv1d, (6, 8, 3), dict(groups=2)), (2, 6, 9)),
+    ((nn.Conv2d, (6, 12, (3, 2)), dict(groups=6, padding=1)), (2, 6, 9, 8)),
+    ((nn.Conv3d, (4, 6, (2, 3, 1)), dict(groups=2)), (2, 4, 5, 7, 6)),
+], ids=["1d", "2d", "3d"])
+def test_int8_capture_quantizes_convolutions_of_every_rank(recipe, layers, shape):
+    pytest.importorskip("torchao")
+    from m2m.capture import quantize_program
+    from m2m.quantize import load_recipe
+    from m2m.workload import Program
+    from tests.test_recipe_extensions import protocol
+
+    kind, sizes, options = layers
+    torch.manual_seed(0)
+    model = Layers(kind(*sizes, **options), nn.ReLU(), kind(sizes[1], 5, 1)).eval()
+    x = (torch.randn(shape),)
+    integer, record, golden, _ = quantize_program(
+        Program("net", model, x), load_recipe(None) if recipe == "default" else protocol("resnet50", software_admission=None))
+    assert record["annotated"]["contraction"] == record["integerized"] == 2
+    assert record["integer_reference"]["status"] == "match"
+    if recipe == "epilogue":
+        assert not record["epilogue"]["kept"]
+    portable = model(*x)
+    assert F.cosine_similarity(torch.from_numpy(golden[0]).flatten(), portable.flatten(), 0) > 0.98
+    assert not m2m.convert(integer, x).opaque_calls

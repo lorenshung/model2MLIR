@@ -16,7 +16,7 @@ from typing import Any
 
 
 def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, dict[str, Any]]:
-    """Rewrite symmetric int8 linear, conv2d and static matmul contractions in place.
+    """Rewrite symmetric int8 linear, convolution and static matmul contractions in place.
 
     Each matched pair of dequantize nodes supplies the actual frozen activation
     and weight scales and integer tensors.  We preserve the bias in f32 after
@@ -25,6 +25,9 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
     shapes are left in portable PT2E form with an explicit refusal. Activation
     scales must be per tensor. Frozen per-output-channel weight scales are
     supported; a scale along the reduction dimension cannot be factored out.
+
+    A convolution has one to three spatial dimensions and any number of groups; each
+    group is one integer product. The ``conv2d`` counts cover every rank.
     """
     import torch
     from torch.fx import GraphModule, Node
@@ -41,16 +44,19 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
     channel_dequant = torch.ops.quantized_decomposed.dequantize_per_channel.default
     dequants = {dequant, channel_dequant}
     linear = torch.ops.aten.linear.default
-    conv2d = torch.ops.aten.conv2d.default
+    convolution = torch.ops.aten.convolution.default
+    convolutions = {
+        torch.ops.aten.conv1d.default,
+        torch.ops.aten.conv2d.default,
+        torch.ops.aten.conv3d.default,
+        convolution,
+    }
     matmuls = {
         torch.ops.aten.matmul.default,
         torch.ops.aten.mm.default,
         torch.ops.aten.bmm.default,
     }
-    unsupported_contractions = {
-        torch.ops.aten.addmm.default,
-        torch.ops.aten.convolution.default,
-    }
+    unsupported_contractions = {torch.ops.aten.addmm.default}
     refusals: list[dict[str, str]] = []
     precision_decisions: list[dict[str, str]] = []
     qparam_receipts: list[dict[str, Any]] = []
@@ -155,16 +161,18 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                        scales_sha256=_tensor_digest(scales))
         return node.args[0], scale, axis, receipt
 
-    def _pair(raw: Any, name: str, *, allow_zero: bool = False) -> tuple[int, int]:
-        values = (raw, raw) if isinstance(raw, int) else tuple(raw) if isinstance(raw, (list, tuple)) else ()
-        minimum = 0 if allow_zero else 1
-        if len(values) != 2 or not all(isinstance(v, int) and v >= minimum for v in values):
+    def _window(node: Node, index: int, name: str, rank: int, default: int) -> tuple[int, ...]:
+        """A convolution parameter per spatial dimension; ``default`` is also its least value."""
+        raw = node.args[index] if len(node.args) > index else node.kwargs.get(name, default)
+        values = (raw,) if isinstance(raw, int) else tuple(raw) if isinstance(raw, (list, tuple)) else ()
+        values = values * rank if len(values) == 1 else values
+        if len(values) != rank or not all(isinstance(v, int) and v >= default for v in values):
             raise ValueError(f"unsupported {name}: {raw!r}")
-        return values[0], values[1]
+        return values
 
     graph = model.graph
     for node in list(graph.nodes):
-        if node.op != "call_function" or node.target not in ({linear, conv2d} | matmuls | unsupported_contractions):
+        if node.op != "call_function" or node.target not in ({linear} | convolutions | matmuls | unsupported_contractions):
             continue
         dequantized = [
             isinstance(arg, Node) and arg.op == "call_function" and arg.target in dequants
@@ -189,7 +197,7 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                     "reason": "PT2E Q/DQ contraction has no verified integer rewrite",
                 })
             continue
-        kind = "linear" if node.target == linear else "conv2d" if node.target == conv2d else "matmul"
+        kind = "linear" if node.target == linear else "conv2d" if node.target in convolutions else "matmul"
         counts[f"{kind}_seen"] += 1
         if not quantized:
             # Plain floating-point islands were not selected by PT2E and do
@@ -218,26 +226,28 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                 ):
                     raise ValueError("linear has unsupported activation, weight or output geometry")
             elif kind == "conv2d":
-                stride = _pair(node.args[3] if len(node.args) > 3 else node.kwargs.get("stride", 1), "stride")
-                padding = _pair(node.args[4] if len(node.args) > 4 else node.kwargs.get("padding", 0), "padding", allow_zero=True)
-                dilation = _pair(node.args[5] if len(node.args) > 5 else node.kwargs.get("dilation", 1), "dilation")
-                groups = node.args[6] if len(node.args) > 6 else node.kwargs.get("groups", 1)
-                if groups != 1:
-                    raise ValueError("grouped convolution needs a separate integer layout")
-                if len(activation_shape) != 4 or len(weight_shape) != 4 or len(result_shape) != 4:
-                    raise ValueError("conv2d requires static NCHW/OIHW rank-4 geometry")
-                n, cin, h, w = activation_shape
-                cout, wcin, kh, kw = weight_shape
-                on, oc, oh, ow = result_shape
-                sh, sw = stride
-                ph, pw = padding
-                dh, dw = dilation
+                rank = len(weight_shape) - 2
+                batched = len(activation_shape) == len(weight_shape)
+                if (rank not in (1, 2, 3) or len(activation_shape) not in (rank + 1, rank + 2)
+                        or len(result_shape) != len(activation_shape)):
+                    raise ValueError("convolution requires one to three static spatial dimensions")
+                if node.target == convolution and (node.args[6] if len(node.args) > 6
+                                                   else node.kwargs.get("transposed", False)):
+                    raise ValueError("transposed convolution has no verified integer rewrite")
+                stride = _window(node, 3, "stride", rank, 1)
+                padding = _window(node, 4, "padding", rank, 0)
+                dilation = _window(node, 5, "dilation", rank, 1)
+                at = 8 if node.target == convolution else 6
+                groups = node.args[at] if len(node.args) > at else node.kwargs.get("groups", 1)
+                n, cin, *size = activation_shape if batched else (1, *activation_shape)
+                on, oc, *out_size = result_shape if batched else (1, *result_shape)
+                cout, group_in, *kernel = weight_shape
                 if (
-                    n != on or cin != wcin or cout != oc
-                    or oh != (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-                    or ow != (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+                    n != on or cin != group_in * groups or cout % groups or cout != oc
+                    or out_size != [(size[i] + 2 * padding[i] - dilation[i] * (kernel[i] - 1) - 1) // stride[i] + 1
+                                    for i in range(rank)]
                 ):
-                    raise ValueError("conv2d output disagrees with input, weight or window geometry")
+                    raise ValueError("convolution output disagrees with input, weight, window or group geometry")
             else:
                 if (
                     len(activation_shape) != len(weight_shape)
@@ -254,7 +264,7 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
             output_axis = len(weight_shape) - 1 if kind == "matmul" else 0
             if weight_axis is not None and weight_axis != output_axis:
                 raise ValueError("weight channel axis must be the output dimension, not a reduction or batch dimension")
-            reduction = activation_shape[-1] if kind != "conv2d" else cin * kh * kw
+            reduction = activation_shape[-1] if kind != "conv2d" else group_in * math.prod(kernel)
             # Each product of signed int8 values is accumulated into i32.
             # Refuse shapes where the declared quant ranges could overflow it.
             # This check is conservative and independent of observed samples.
@@ -281,41 +291,36 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
             elif kind == "conv2d":
                 # Every int8 value is exactly representable as f32, but no float
                 # im2col is needed: zero-pad, slice and concatenate on int8 itself.
-                padded = activation
-                if ph or pw:
+                padded = activation if batched else graph.call_function(
+                    torch.ops.aten.unsqueeze.default, args=(activation, 0))
+                if any(padding):
                     padded = graph.call_function(
                         torch.ops.aten.constant_pad_nd.default,
-                        args=(activation, [pw, pw, ph, ph], 0),
+                        args=(padded, [extent for extent in reversed(padding) for _ in range(2)], 0),
                     )
+                positions, taps = n * math.prod(out_size), math.prod(kernel)
+                channels_last = [0, *range(2, rank + 2), 1]
                 patches = []
-                for ih in range(kh):
-                    for iw in range(kw):
+                for tap in product(*(range(extent) for extent in kernel)):
+                    patch = padded
+                    for axis, offset in enumerate(tap):
+                        start = offset * dilation[axis]
                         patch = graph.call_function(
                             torch.ops.aten.slice.Tensor,
-                            args=(padded, 2, ih * dh, ih * dh + oh * sh, sh),
+                            args=(patch, axis + 2, start, start + out_size[axis] * stride[axis], stride[axis]),
                         )
-                        patch = graph.call_function(
-                            torch.ops.aten.slice.Tensor,
-                            args=(patch, 3, iw * dw, iw * dw + ow * sw, sw),
-                        )
-                        patch = graph.call_function(
-                            torch.ops.aten.permute.default,
-                            args=(patch, [0, 2, 3, 1]),
-                        )
-                        patches.append(graph.call_function(
-                            torch.ops.aten.reshape.default,
-                            args=(patch, [n * oh * ow, cin]),
-                        ))
+                    patch = graph.call_function(torch.ops.aten.permute.default, args=(patch, channels_last))
+                    patches.append(graph.call_function(
+                        torch.ops.aten.reshape.default,
+                        args=(patch, [positions, cin]),
+                    ))
                 lhs = patches[0] if len(patches) == 1 else graph.call_function(
                     torch.ops.aten.cat.default, args=(patches, 1)
                 )
-                rhs = graph.call_function(
-                    torch.ops.aten.permute.default,
-                    args=(weight, [0, 2, 3, 1]),
-                )
+                rhs = graph.call_function(torch.ops.aten.permute.default, args=(weight, channels_last))
                 rhs = graph.call_function(
                     torch.ops.aten.reshape.default,
-                    args=(rhs, [cout, cin * kh * kw]),
+                    args=(rhs, [cout, group_in * taps]),
                 )
                 rhs = graph.call_function(torch.ops.aten.transpose.int, args=(rhs, 0, 1))
             if kind == "matmul":
@@ -332,6 +337,19 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                     args=(graph.call_function(torch.ops.aten.stack.default, args=(matrices, 0)), list(result_shape)),
                 )
                 counts["integer_mm_emitted"] += len(matrices)
+            elif kind == "conv2d" and groups > 1:
+                by_channel = graph.call_function(torch.ops.aten.reshape.default, args=(lhs, [positions, taps, cin]))
+                group_out, products = cout // groups, []
+                for group in range(groups):
+                    patch = graph.call_function(
+                        torch.ops.aten.slice.Tensor, args=(by_channel, 2, group * group_in, (group + 1) * group_in))
+                    patch = graph.call_function(
+                        torch.ops.aten.reshape.default, args=(patch, [positions, taps * group_in]))
+                    kernels = graph.call_function(
+                        torch.ops.aten.slice.Tensor, args=(rhs, 1, group * group_out, (group + 1) * group_out))
+                    products.append(graph.call_function(torch.ops.aten._int_mm.default, args=(patch, kernels)))
+                accumulator = graph.call_function(torch.ops.aten.cat.default, args=(products, 1))
+                counts["integer_mm_emitted"] += groups
             else:
                 accumulator = graph.call_function(torch.ops.aten._int_mm.default, args=(lhs, rhs))
                 counts["integer_mm_emitted"] += 1
@@ -350,12 +368,15 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
             if kind == "linear":
                 value = graph.call_function(torch.ops.aten.reshape.default, args=(value, list(result_shape)))
             elif kind == "conv2d":
-                value = graph.call_function(torch.ops.aten.reshape.default, args=(value, [n, oh, ow, cout]))
-                value = graph.call_function(torch.ops.aten.permute.default, args=(value, [0, 3, 1, 2]))
+                value = graph.call_function(torch.ops.aten.reshape.default, args=(value, [n, *out_size, cout]))
+                value = graph.call_function(torch.ops.aten.permute.default,
+                                            args=(value, [0, rank + 1, *range(1, rank + 1)]))
             if bias is not None:
                 if kind == "conv2d":
-                    bias = graph.call_function(torch.ops.aten.reshape.default, args=(bias, [1, cout, 1, 1]))
+                    bias = graph.call_function(torch.ops.aten.reshape.default, args=(bias, [1, cout, *[1] * rank]))
                 value = graph.call_function(torch.ops.aten.add.Tensor, args=(value, bias))
+            if kind == "conv2d" and not batched:
+                value = graph.call_function(torch.ops.aten.squeeze.dim, args=(value, 0))
             if kind == "conv2d":
                 # The source convolution returns row-major storage, not a permuted view. PyTorch adds
                 # in storage order, so a later full reduction would round differently.

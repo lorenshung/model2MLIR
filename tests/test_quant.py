@@ -319,34 +319,6 @@ def test_a_reduction_after_an_integer_convolution_rounds_as_after_the_source():
         torch.testing.assert_close(rewritten(*inputs), reference.output, atol=0, rtol=0)
 
 
-def test_pt2e_grouped_conv_is_explicitly_refused():
-    from m2m.quantize.integerize import integerize_pt2e
-
-    class Grouped(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.register_buffer("qweight", torch.ones((4, 2, 3, 3), dtype=torch.int8))
-
-        def forward(self, x):
-            qx = torch.ops.quantized_decomposed.quantize_per_tensor.default(
-                x, 0.125, 0, -128, 127, torch.int8
-            )
-            dx = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
-                qx, 0.125, 0, -128, 127, torch.int8
-            )
-            dw = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
-                self.qweight, 0.25, 0, -127, 127, torch.int8
-            )
-            return torch.ops.aten.conv2d.default(dx, dw, None, [1, 1], [1, 1], [1, 1], 2)
-
-    inputs = (torch.randn(1, 4, 8, 8),)
-    model = torch.export.export(Grouped().eval(), inputs).module()
-    _, receipt = integerize_pt2e(model, inputs)
-    assert receipt["quantized_by_kind"]["conv2d"] == {"seen": 1, "integerized": 0, "remaining": 1}
-    assert receipt["quantized_contractions_remaining"] == 1
-    assert "grouped convolution" in receipt["refusals"][0]["reason"]
-
-
 def test_pt2e_census_excludes_unquantized_float_island():
     from m2m.quantize.integerize import integerize_pt2e
 

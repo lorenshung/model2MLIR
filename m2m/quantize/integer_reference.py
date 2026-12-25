@@ -1,12 +1,12 @@
 """Independent integer-contraction reference for TorchAO PT2E Q/DQ graphs.
 
-PT2E's portable converted form expresses quantized Conv2d/Linear as dequantize ->
+PT2E's portable converted form expresses a quantized convolution or Linear as dequantize ->
 floating-point contraction.  Integer targets instead accumulate the frozen qvalues in
 i32 and apply the two scales after the reduction.  Those expressions are algebraically
 equivalent over the reals but not bit-identical after a long floating-point network.
 
 This executor keeps every non-contraction operation in Torch and replaces only a
-Conv2d/Linear whose two operands are float32 PT2E dequantize operations. Other
+convolution/Linear whose two operands are float32 PT2E dequantize operations. Other
 dequantize precisions retain their source floating contraction and are not counted
 as integer work. It therefore provides a framework-side integer reference without
 consuming compiler IR, target code, or target output. Unsupported integer layouts
@@ -40,12 +40,11 @@ class IntegerReferenceResult:
         return self.conv2d_count + self.linear_count + self.matmul_count
 
 
-def _pair(value: Any) -> tuple[int, int]:
-    if isinstance(value, int):
-        return value, value
-    values = tuple(int(v) for v in value)
-    if len(values) != 2:
-        raise ValueError(f"expected a 2-D convolution parameter, got {value!r}")
+def _window(value: Any, rank: int) -> tuple[int, ...]:
+    values = (value,) if isinstance(value, int) else tuple(int(v) for v in value)
+    values = values * rank if len(values) == 1 else values
+    if len(values) != rank:
+        raise ValueError(f"expected a {rank}-D convolution parameter, got {value!r}")
     return values
 
 
@@ -219,7 +218,13 @@ def run_pt2e_integer_reference(
     import torch.nn.functional as F
     from torch.fx import Interpreter, Node
 
-    conv2d = torch.ops.aten.conv2d.default
+    convolution = torch.ops.aten.convolution.default
+    convolutions = (
+        torch.ops.aten.conv1d.default,
+        torch.ops.aten.conv2d.default,
+        torch.ops.aten.conv3d.default,
+        convolution,
+    )
     linear = torch.ops.aten.linear.default
     matmuls = (
         torch.ops.aten.matmul.default,
@@ -342,7 +347,7 @@ def run_pt2e_integer_reference(
             return q - zp
 
         def run_node(self, node: Any) -> Any:
-            if node.op != "call_function" or node.target not in (conv2d, linear, *matmuls):
+            if node.op != "call_function" or node.target not in (*convolutions, linear, *matmuls):
                 return super().run_node(node)
             # The integerizer only rewrites contractions whose operands are
             # direct PT2E dequantize nodes.  An attention matmul over the
@@ -414,56 +419,54 @@ def run_pt2e_integer_reference(
                 self.matmul_count += 1
                 return out
 
-            stride = _pair(args[3] if len(args) > 3 else kwargs.get("stride", 1))
-            padding = _pair(args[4] if len(args) > 4 else kwargs.get("padding", 0))
-            dilation = _pair(args[5] if len(args) > 5 else kwargs.get("dilation", 1))
-            groups = int(args[6] if len(args) > 6 else kwargs.get("groups", 1))
-            if xq.ndim != 4 or wq.ndim != 4:
-                raise ValueError(f"integer Conv2d requires rank-4 NCHW/OIHW, got {xq.shape}/{wq.shape}")
-            if groups < 1 or xq.shape[1] % groups or wq.shape[0] % groups:
-                raise ValueError(f"invalid grouped Conv2d geometry: {xq.shape}/{wq.shape}, groups={groups}")
-            kh, kw = int(wq.shape[-2]), int(wq.shape[-1])
-            if int(wq.shape[1]) * kh * kw * 128 * 128 > (1 << 31) - 1:
-                raise ValueError("integer Conv2d may overflow its i32 accumulator")
-            cols = F.unfold(
-                xq.to(torch.float32), (kh, kw), dilation=dilation,
-                padding=padding, stride=stride).to(torch.int32)
-            batch, _, positions = cols.shape
-            cin_group = int(xq.shape[1]) // groups
-            cout_group = int(wq.shape[0]) // groups
-            cols = cols.reshape(batch, groups, cin_group * kh * kw, positions)
-            weights = wq.reshape(groups, cout_group, cin_group * kh * kw)
-            acc = torch.matmul(weights.unsqueeze(0), cols).reshape(batch, wq.shape[0], positions)
-            oh = (int(xq.shape[2]) + 2 * padding[0] - dilation[0] * (kh - 1) - 1) // stride[0] + 1
-            ow = (int(xq.shape[3]) + 2 * padding[1] - dilation[1] * (kw - 1) - 1) // stride[1] + 1
-            if oh * ow != positions:
-                raise ValueError(f"unfold produced {positions} columns, expected {oh}x{ow}")
-            out = acc.reshape(batch, wq.shape[0], oh, ow).to(torch.float32)
+            if node.target == convolution and (args[6] if len(args) > 6 else kwargs.get("transposed", False)):
+                raise ValueError("integer reference does not cover transposed convolution")
+            rank, batched = wq.ndim - 2, xq.ndim == wq.ndim
+            if rank not in (1, 2, 3) or xq.ndim not in (rank + 1, rank + 2):
+                raise ValueError(f"integer convolution requires 1 to 3 spatial dimensions, got {xq.shape}/{wq.shape}")
+            image = xq if batched else xq.unsqueeze(0)
+            stride = _window(args[3] if len(args) > 3 else kwargs.get("stride", 1), rank)
+            padding = _window(args[4] if len(args) > 4 else kwargs.get("padding", 0), rank)
+            dilation = _window(args[5] if len(args) > 5 else kwargs.get("dilation", 1), rank)
+            at = 8 if node.target == convolution else 6
+            groups = int(args[at] if len(args) > at else kwargs.get("groups", 1))
+            batch, channels = image.shape[:2]
+            cin_group, kernel = int(wq.shape[1]), wq.shape[2:]
+            if groups < 1 or channels != cin_group * groups or wq.shape[0] % groups:
+                raise ValueError(f"invalid grouped convolution geometry: {xq.shape}/{wq.shape}, groups={groups}")
+            reduction = cin_group * math.prod(kernel)
+            if reduction * 128 * 128 > (1 << 31) - 1:
+                raise ValueError("integer convolution may overflow its i32 accumulator")
+            # Windows are [N, C, *out, *kernel]. K is ordered (*kernel, channel), as the
+            # integerized graph assembles each patch, so the MAC prefixes below are its own.
+            windows = F.pad(image, [extent for extent in reversed(padding) for _ in range(2)])
+            for axis in range(rank):
+                span = dilation[axis] * (kernel[axis] - 1) + 1
+                windows = windows.unfold(axis + 2, span, stride[axis])[..., :: dilation[axis]]
+            out_size = windows.shape[2 : rank + 2]
+            cols = windows.reshape(batch, groups, cin_group, math.prod(out_size), math.prod(kernel))
+            cols = cols.permute(0, 1, 3, 4, 2).reshape(batch, groups, -1, reduction)
+            weights = wq.reshape(groups, -1, cin_group, math.prod(kernel)).transpose(2, 3).reshape(groups, -1, reduction)
+            acc = torch.matmul(weights.unsqueeze(0), cols.transpose(2, 3))
+            out = acc.reshape(batch, wq.shape[0], *out_size).to(torch.float32)
             out = out * torch.as_tensor(sx, dtype=torch.float32, device=acc.device)
             weight_scale = torch.as_tensor(sw, device=acc.device)
             if weight_channel is not None:
-                weight_scale = weight_scale.reshape(1, -1, 1, 1)
+                weight_scale = weight_scale.reshape(1, -1, *[1] * rank)
             out = out * weight_scale
             if weight_channel is not None:
                 out = out.to(torch.float32)
             if bias is not None:
-                out = out + bias.reshape(1, -1, 1, 1)
+                out = out + bias.reshape(1, -1, *[1] * rank)
+            if not batched:
+                out = out.squeeze(0)
             maximum = 0
-            # The integerized graph's _int_mm assembles each patch with
-            # (kernel_h, kernel_w, channel) as its K order. F.unfold above uses
-            # (channel, kernel_h, kernel_w); final sums agree but intermediate
-            # MAC prefixes need the *emitted* order.
-            prefix_cols = cols.reshape(batch, groups, cin_group, kh, kw, positions)
-            prefix_cols = prefix_cols.permute(0, 1, 3, 4, 2, 5).reshape(batch, groups, cin_group * kh * kw, positions)
-            prefix_weights = weights.reshape(groups, cout_group, cin_group, kh, kw)
-            prefix_weights = prefix_weights.permute(0, 1, 3, 4, 2).reshape(groups, cout_group, cin_group * kh * kw)
             for batch_index in range(batch):
                 for group_index in range(groups):
-                    left = prefix_cols[batch_index, group_index].transpose(0, 1)
-                    maximum = max(maximum, _max_partial_sum(left, prefix_weights[group_index]))
+                    maximum = max(maximum, _max_partial_sum(cols[batch_index, group_index], weights[group_index]))
             self.record(node, "conv2d", xq, wq, maximum,
-                        reduction_k=cin_group * kh * kw,
-                        reduction_order="kh_kw_channel", bias=bias,
+                        reduction_k=reduction,
+                        reduction_order="kh_kw_channel" if rank == 2 else "kernel_channel", bias=bias,
                         geometry={"stride": list(stride), "padding": list(padding),
                                   "dilation": list(dilation), "groups": groups})
             self.conv2d_count += 1

@@ -288,8 +288,7 @@ def build_quantizer(recipe: Recipe, layers: Mapping[str, tuple[str, str | None]]
                     continue
                 operand, kernel = node.args[:2]
                 stored = self.weight
-                if weight_spec["granularity"] == "channel" and node.target not in (aten.linear.default,
-                                                                                    aten.conv2d.default):
+                if weight_spec["granularity"] == "channel" and node.target in operators[ACTIVATION_CONTRACTION]:
                     # A matmul's stored [..., K, N] operand has its output channels on the LAST axis.
                     stored = quantization_spec(weight_spec, is_weight=True, eps=eps,
                                                channel_axis=kernel.meta["val"].dim() - 1)
