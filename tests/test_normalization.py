@@ -61,3 +61,29 @@ def test_arithmetic_on_such_statistics_is_refused():
 
     assert call(VALUES).dtype is F32
     assert "aten_native_layer_norm" in m2m.convert(Results(call), (VALUES,)).opaque_calls
+
+
+@FLOATS
+@pytest.mark.parametrize("dim, correction, keepdim", [(1, 1, False), (None, 0, False), ((0, -1), 2.5, True), (2, 9, False)])
+def test_variance_and_standard_deviation(tmp_path, dtype, dim, correction, keepdim):
+    def call(x):
+        options = {"correction": correction, "keepdim": keepdim}
+        return (x.var(dim, **options), x.std(dim, **options), *torch.var_mean(x, dim, **options),
+                *torch.std_mean(x, dim, **options))
+
+    check(tmp_path, call, VALUES * 0.01 + 20, dtype)
+
+
+def test_variance_of_infinite_equal_single_and_no_elements(tmp_path):
+    x = torch.tensor([[torch.inf, 1, 2], [1, -torch.inf, 2], [3, 3, 3]])
+    check(tmp_path, lambda x: (*torch.var_mean(x, 1), *torch.var_mean(x[2, 0], correction=0), x[2, 0].std(),
+                               *torch.var_mean(x[:0], 0, correction=-2)), x, F32)
+
+
+def test_variance_of_complex_elements(tmp_path):
+    def call(x):
+        x = torch.view_as_complex(x.reshape(4, 15, 2))
+        variance, mean = torch.var_mean(x, 1)
+        return variance, torch.view_as_real(mean), x.std(0)
+
+    check(tmp_path, call, VALUES, F32)

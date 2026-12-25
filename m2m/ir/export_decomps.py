@@ -8,11 +8,13 @@ below rewrites each into ops the importer lowers. ``inline_set_grad_hops`` flatt
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
 
 _aten = torch.ops.aten
+_HALF = (torch.float16, torch.bfloat16)
 
 
 def _empty_permuted(size, physical_layout, *, dtype=None, layout=None, device=None, pin_memory=None):
@@ -101,6 +103,43 @@ def _diagonal_scatter(input, src, offset=0, dim1=0, dim2=1):
     end = start + src.size(-1) * (columns + 1)
     flat = torch.slice_scatter(planes.flatten(-2), src.to(input.dtype), -1, start, end, columns + 1)
     return flat.unflatten(-1, planes.shape[-2:]).movedim((-2, -1), (dim1, dim2))
+
+
+def _moments(x, dim, correction, keepdim):
+    """Variance, in the type that ATen accumulates it in (f32 for half types, else f64), and mean."""
+    if x.is_complex():
+        parts = [_moments(part, dim, correction, keepdim) for part in torch.view_as_real(x).unbind(-1)]
+        return parts[0][0] + parts[1][0], torch.view_as_complex(torch.stack([mean for _, mean in parts], -1))
+    dims = [d % x.dim() for d in dim or range(x.dim())] if x.dim() else []
+    count = math.prod(x.size(d) for d in dims)
+    wide = x.float() if x.dtype in _HALF else x.double()
+    mean = wide.mean(dims, keepdim=True) if dims else wide
+    squares = (wide - mean).square()
+    if dims:
+        squares = squares.sum(dims, keepdim)
+        mean = mean if keepdim else mean.squeeze(dims)
+    # ATen updates its mean one element at a time, so an infinite element followed by any other gives NaN.
+    mean = torch.where(squares != squares, squares, mean)
+    freedom = max(count - (1 if correction is None else correction), 0) if count else 0
+    return squares / freedom, mean.to(x.dtype)
+
+
+def _var_mean(x, dim=None, *, correction=None, keepdim=False):
+    variance, mean = _moments(x, dim, correction, keepdim)
+    return variance.to(x.dtype.to_real()), mean
+
+
+def _std_mean(x, dim=None, *, correction=None, keepdim=False):
+    variance, mean = _moments(x, dim, correction, keepdim)
+    return variance.sqrt().to(x.dtype.to_real()), mean
+
+
+def _var(x, dim=None, *, correction=None, keepdim=False):
+    return _var_mean(x, dim, correction=correction, keepdim=keepdim)[0]
+
+
+def _std(x, dim=None, *, correction=None, keepdim=False):
+    return _std_mean(x, dim, correction=correction, keepdim=keepdim)[0]
 
 
 def _convolution_input_gradient(grad_output, input, weight, stride, padding, dilation, groups):
@@ -307,6 +346,10 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.select_scatter.default: _select_scatter,
     _aten.diagonal_scatter.default: _diagonal_scatter,
     _aten.convolution_backward.default: _convolution_backward,
+    _aten.var.correction: _var,
+    _aten.var_mean.correction: _var_mean,
+    _aten.std.correction: _std,
+    _aten.std_mean.correction: _std_mean,
     **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
                                         _aten.permute_copy.default, _aten.unbind_copy.int]),
 }
