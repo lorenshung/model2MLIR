@@ -3386,8 +3386,8 @@ def decompose_convolution(operands, meta, node_name):
 # those two ops become identities and a learned "complex" parameter (which torch stores as a
 # real (..., 2) Parameter) needs no conversion at all.
 #
-# Every transform is emitted as `linalg.matmul` against CONSTANT twiddle matrices rather than
-# as a radix-decomposed butterfly network. Three reasons, in order of importance:
+# Every transform is emitted as a matrix product with CONSTANT twiddles that skips zero twiddles
+# (`_dft_matmul`) rather than as a radix-decomposed butterfly network. Three reasons, in order of importance:
 #
 #   1. A consumer's vector schedule matches contractions. A DFT expressed as matmuls
 #      therefore inherits that target's tiling, its integer/half datapath and its
@@ -3507,6 +3507,35 @@ def _restore_axis(src, rest: list[int], out_len: int, axis: int, rank: int, elem
     return ops, cur
 
 
+def _dft_matmul(a, b, m: int, n: int, elem: Any):
+    """``a @ b`` in which a zero of ``b`` takes no part, so that an infinite sample reaches only its own bins."""
+    from xdsl.dialects.arith import AddfOp, CmpfOp, ConstantOp, MulfOp, SelectOp
+    from xdsl.dialects.builtin import AffineMapAttr, FloatAttr
+    from xdsl.dialects.linalg import GenericOp, IteratorType, IteratorTypeAttr, YieldOp
+    from xdsl.ir import Block, Region
+    from xdsl.ir.affine import AffineMap
+
+    result_type = TensorType(elem, [m, n])
+    ops, acc = _zero_acc(result_type, elem)
+    block = Block(arg_types=[elem] * 3)
+    sample, factor, total = block.args
+    zero = ConstantOp(FloatAttr(0.0, elem), elem)
+    counts = CmpfOp(factor, zero.result, "une")
+    term = MulfOp(sample, factor)
+    added = AddfOp(total, term.result)
+    chosen = SelectOp(counts.result, added.result, total)
+    block.add_ops([zero, counts, term, added, chosen, YieldOp(chosen.result)])
+    generic = GenericOp(
+        inputs=[a, b], outputs=[acc], body=Region(block),
+        indexing_maps=[AffineMapAttr(AffineMap.from_callable(f)) for f in (
+            lambda i, j, k: (i, k), lambda i, j, k: (k, j), lambda i, j, k: (i, j))],
+        iterator_types=[IteratorTypeAttr(kind) for kind in (
+            IteratorType.PARALLEL, IteratorType.PARALLEL, IteratorType.REDUCTION)],
+        result_types=[result_type],
+    )
+    return [*ops, generic], generic.results[0]
+
+
 def _twiddles(length: int, n_out: int, *, sign: float, scale: float, period: int | None = None,
               fold: list[float] | None = None):
     """``(cos_matrix, sin_matrix)`` of shape ``(length, n_out)`` for ``e^{sign*i*2*pi*kn/period}``.
@@ -3528,9 +3557,11 @@ def _twiddles(length: int, n_out: int, *, sign: float, scale: float, period: int
         cr, sr = [], []
         mult = scale * (fold[n] if fold is not None else 1.0)
         for k in range(n_out):
-            w = 2.0 * math.pi * k * n / per
-            cr.append(mult * math.cos(w))
-            sr.append(mult * sign * math.sin(w))
+            turn = k * n % per / per
+            exact = {0.0: (1, 0), 0.25: (0, 1), 0.5: (-1, 0), 0.75: (0, -1)}
+            cosine, sine = exact.get(turn) or (math.cos(2.0 * math.pi * turn), math.sin(2.0 * math.pi * turn))
+            cr.append(mult * cosine)
+            sr.append(mult * sign * sine)
         cos_m.append(cr)
         sin_m.append(sr)
     return cos_m, sin_m
@@ -3553,8 +3584,8 @@ def _dft_axis_real_in(x, shape, axis, length, n_out, elem, *, scale):
     c_ops, c_ssa = _const_matrix(cos_m, elem)
     s_ops, s_ssa = _const_matrix(sin_m, elem)
     ops += c_ops + s_ops
-    re_ops, re_flat = _matmul_2d(flat, c_ssa, m, n_out, elem)
-    im_ops, im_flat = _matmul_2d(flat, s_ssa, m, n_out, elem)
+    re_ops, re_flat = _dft_matmul(flat, c_ssa, m, n_out, elem)
+    im_ops, im_flat = _dft_matmul(flat, s_ssa, m, n_out, elem)
     ops += re_ops + im_ops
     out_shape = list(shape)
     out_shape[axis] = n_out
@@ -3591,8 +3622,8 @@ def _dft_axis_complex(re, im, shape, axis, length, n_out, elem, *, sign, scale,
     ops += c_ops + s_ops
     flat_t = TensorType(elem, [m, n_out])
 
-    rc_ops, rc = _matmul_2d(fr, c_ssa, m, n_out, elem)
-    is_ops, is_ = _matmul_2d(fi, s_ssa, m, n_out, elem)
+    rc_ops, rc = _dft_matmul(fr, c_ssa, m, n_out, elem)
+    is_ops, is_ = _dft_matmul(fi, s_ssa, m, n_out, elem)
     ops += rc_ops + is_ops
     # Zr = Xr@C - Xi@S  (the sign of the sine term is already inside S via `sign`)
     zr = _elementwise([rc, is_], flat_t, _bin_build(SubfOp))
@@ -3608,8 +3639,8 @@ def _dft_axis_complex(re, im, shape, axis, length, n_out, elem, *, sign, scale,
     if real_out:
         return ops, rr[1], None, out_shape
 
-    ic_ops, ic = _matmul_2d(fi, c_ssa, m, n_out, elem)
-    rs_ops, rs = _matmul_2d(fr, s_ssa, m, n_out, elem)
+    ic_ops, ic = _dft_matmul(fi, c_ssa, m, n_out, elem)
+    rs_ops, rs = _dft_matmul(fr, s_ssa, m, n_out, elem)
     ops += ic_ops + rs_ops
     zi = _elementwise([ic, rs], flat_t, _bin_build(AddfOp))
     if zi is None:
