@@ -168,6 +168,12 @@ def _masked_copies_to_select(exported: Any) -> int:
     return rewritten
 
 
+def _draws(exported: Any) -> int:
+    """The calls that take numbers from PyTorch's generator. A dropout outside training takes none."""
+    return sum(torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ())
+               and not ("dropout" in str(node.target) and node.args[2:3] == (False,)) for node in exported.graph.nodes)
+
+
 def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:
     """Return a decomposed, flat ``ExportedProgram`` ready for the FX importer."""
     exported = model if is_exported_program(model) else export_module(model, example_inputs)
@@ -177,7 +183,10 @@ def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:
                if isinstance(module, torch.fx.GraphModule) for node in module.graph.nodes):
         _inline_grad_regions(exported)
     _drop_submodule_call_signatures(exported)
+    drawn = _draws(exported)
     prepared = exported.run_decompositions(_decomposition_table(exported))
+    if 0 < _draws(prepared) < drawn:
+        raise ValueError("a random draw that nothing reads was removed, so the other draws would differ from PyTorch's")
     _inline_grad_regions(prepared)
     _masked_copies_to_select(prepared)
     return prepared

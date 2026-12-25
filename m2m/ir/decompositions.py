@@ -8406,6 +8406,10 @@ DECOMPOSITION_TABLE.update({
     "aten.fmod.Tensor": _make_signed_binary("fmod", _fmod_build),
 })
 
+from m2m.ir.cpu_random import RANDOM  # noqa: E402
+
+DECOMPOSITION_TABLE.update(RANDOM)
+
 
 __all__ = [
     "DECOMPOSITION_TABLE",

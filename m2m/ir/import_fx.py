@@ -67,6 +67,7 @@ from xdsl.ir import Attribute, Block, BlockArgument, Operation, Region, SSAValue
 from xdsl.printer import Printer
 
 from m2m.ir import unsigned
+from m2m.ir.cpu_random import CpuRandom
 from m2m.ir.decompositions import (
     DECOMPOSITION_TABLE,
     DecompFn,
@@ -122,6 +123,7 @@ _reg("gather_scatter", "gather", "embedding", "embedding_lookup", "index_gather"
      "mask_gather", "index_put", "mask_scatter")
 _reg("scan", "cumsum")
 _reg("search", "bucketize")
+_reg("random", "rand", "randn", "randperm", "native_dropout")
 _reg("quantize", "quantize_per_tensor", "quantize_per_channel", "quantize_per_group",
      "dequantize_per_tensor", "dequantize_per_channel", "dequantize_per_group",
      "choose_qparams_per_tensor", "choose_qparams_per_channel", "dequantize", "quant_param")
@@ -372,6 +374,7 @@ class FXImporter:
     explicit_blackboxes: set[str] = field(default_factory=set)
     dynamic_decompositions: dict[str, DecompFn] = field(default_factory=dict)
     func_name: str = "forward"
+    loop_body: bool = False
     values: dict[str, SSAValue] = field(default_factory=dict, init=False, repr=False)
     operations: dict[Operation, str] = field(default_factory=dict, init=False, repr=False)
 
@@ -432,7 +435,7 @@ class FXImporter:
                 return False
             carried_types = [v.type for v in carried_ssa]
 
-            sub = FXImporter(allow_opaque_fallback=self.allow_opaque_fallback)
+            sub = FXImporter(allow_opaque_fallback=self.allow_opaque_fallback, loop_body=True)
             fake_ep = SimpleNamespace(graph=body_gm.graph, graph_module=body_gm,
                                       graph_signature=getattr(body_gm, "graph_signature", None))
             sub_mod = sub.import_graph(fake_ep)
@@ -520,6 +523,7 @@ class FXImporter:
         """Convert an ExportedProgram's FX graph to an xDSL module."""
         reset_region_counters()
         self._pending_extern_funcs = []
+        random = None if self.loop_body else CpuRandom()  # A loop would repeat the draws of its first iteration.
         graph = exported_program.graph
         nodes = list(graph.nodes)
         self.operations = {}
@@ -931,6 +935,7 @@ class FXImporter:
                             operands.append(value)
                             meta["_fx_ssa_args"][index] = value
                 meta["_fx_result_reads"] = [user for user in node.users if user.target is operator.getitem]
+                meta["_random"] = random
                 meta["_aten_target"] = target_str  # provenance: source aten op
                 try:
                     result = (decomp_fn(operands, meta, node.name) if external_rule
