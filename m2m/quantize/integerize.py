@@ -238,6 +238,10 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                                     for i in range(rank)]
                 ):
                     raise ValueError("convolution output disagrees with input, weight, window or group geometry")
+            elif len(weight_shape) == 2 < len(activation_shape):
+                if (activation_shape[-1] != weight_shape[0]
+                        or result_shape != (*activation_shape[:-1], weight_shape[1])):
+                    raise ValueError("matmul has unsupported output geometry")
             else:
                 if (
                     len(activation_shape) != len(weight_shape)
@@ -272,12 +276,15 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
 
         preceding = set(graph.nodes)
         with graph.inserting_before(node):
-            if kind == "linear":
+            # One matrix for every row of the activation: a single product over all its rows.
+            flat = kind == "linear" or kind == "matmul" and len(weight_shape) == 2 < len(activation_shape)
+            if flat:
                 lhs = graph.call_function(
                     torch.ops.aten.reshape.default,
                     args=(activation, [-1, activation_shape[-1]]),
                 )
-                rhs = graph.call_function(torch.ops.aten.transpose.int, args=(weight, 0, 1))
+                rhs = weight if kind == "matmul" else graph.call_function(
+                    torch.ops.aten.transpose.int, args=(weight, 0, 1))
             elif kind == "conv2d":
                 # Every int8 value is exactly representable as f32, but no float
                 # im2col is needed: zero-pad, slice and concatenate on int8 itself.
@@ -313,7 +320,7 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                     args=(rhs, [cout, group_in * taps]),
                 )
                 rhs = graph.call_function(torch.ops.aten.transpose.int, args=(rhs, 0, 1))
-            if kind == "matmul":
+            if kind == "matmul" and not flat:
                 matrices = []
                 for batch_indices in product(*(range(extent) for extent in batch_shape)):
                     lhs = activation
@@ -357,7 +364,7 @@ def integerize_pt2e(model: Any, example_inputs: tuple[Any, ...]) -> tuple[Any, d
                                             kwargs={"dtype": torch.float32})
             if alpha != 1:
                 value = graph.call_function(torch.ops.aten.mul.Tensor, args=(value, alpha))
-            if kind == "linear":
+            if flat:
                 value = graph.call_function(torch.ops.aten.reshape.default, args=(value, list(result_shape)))
             elif kind == "conv2d":
                 value = graph.call_function(torch.ops.aten.reshape.default, args=(value, [n, *out_size, cout]))

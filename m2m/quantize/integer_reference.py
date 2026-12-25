@@ -403,8 +403,8 @@ def run_pt2e_integer_reference(
             if node.target in matmuls:
                 if (
                     xq.ndim < 2
-                    or xq.ndim != wq.ndim
-                    or xq.shape[:-2] != wq.shape[:-2]
+                    or wq.ndim < 2
+                    or wq.ndim > 2 and xq.shape[:-2] != wq.shape[:-2]
                     or xq.shape[-1] != wq.shape[-2]
                 ):
                     raise ValueError(f"invalid integer Matmul geometry: {xq.shape}/{wq.shape}")
@@ -420,10 +420,9 @@ def run_pt2e_integer_reference(
                 if bias is not None:
                     out = out + bias * kwargs.get("beta", 1)
                 maximum = 0
-                for index in range(math.prod(xq.shape[:-2])):
-                    left = xq.reshape(-1, *xq.shape[-2:])[index]
-                    right = wq.reshape(-1, *wq.shape[-2:])[index].transpose(0, 1)
-                    maximum = max(maximum, _max_partial_sum(left, right))
+                weights = wq.expand(*xq.shape[:-2], *wq.shape[-2:])  # a 2-D weight serves every batch
+                for left, right in zip(xq.reshape(-1, *xq.shape[-2:]), weights.reshape(-1, *wq.shape[-2:]), strict=True):
+                    maximum = max(maximum, _max_partial_sum(left, right.transpose(0, 1)))
                 self.record(node, "matmul", xq, wq, maximum,
                             reduction_k=int(xq.shape[-1]), reduction_order="k_ascending", bias=bias)
                 self.matmul_count += 1

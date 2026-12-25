@@ -112,6 +112,14 @@ def test_addmm_is_exact(factors, bias_shape):
     check(site, x, exact + site.bias * factors.get("beta", 1) if factors.get("beta", 1) else exact)
 
 
+@pytest.mark.parametrize("x_shape", [(2, 5, 11), (1, 6, 11), (2, 3, 5, 11)], ids=str)
+def test_a_matmul_with_one_matrix_for_every_batch_is_exact(x_shape):
+    x = codes(*x_shape)
+    site = Site(lambda x, w, b: x @ w, codes(11, 7, seed=1), 7, axis=1)
+    receipt = check(site, x, (x.double() @ site.weight.double()).float() * torch.tensor(X_SCALE) * site.scales)
+    assert receipt["integer_mm_emitted"] == 1
+
+
 def test_a_transposed_convolution_is_refused_by_name():
     site = Site(lambda x, w, b: A.convolution(x, w, None, [2, 2], [0, 0], [1, 1], True, [0, 0], 1),
                 codes(6, 4, 3, 2), 6)
@@ -141,6 +149,33 @@ def test_int8_capture_quantizes_addmm_with_a_stored_weight():
     assert record["annotated"]["contraction"] == record["integerized"] == 2
     assert F.cosine_similarity(torch.from_numpy(golden[0]).flatten(), model(*x).flatten(), 0) > 0.98
     assert not m2m.convert(integer, x).opaque_calls
+
+
+class Embedding(nn.Module):
+    """A decoder's output layer: hidden states times the transposed embedding table."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.first, self.table = nn.Linear(9, 11), nn.Parameter(torch.randn(table))
+
+    def forward(self, x):
+        return torch.relu(self.first(x)) @ self.table.transpose(-1, -2)
+
+
+def test_int8_capture_quantizes_a_tied_embedding():
+    pytest.importorskip("torchao")
+    from m2m.capture import CaptureError, quantize_program
+    from m2m.quantize import load_recipe
+    from m2m.workload import Program
+
+    torch.manual_seed(0)
+    model, x = Embedding((20, 11)).eval(), (torch.randn(1, 5, 9),)
+    integer, record, golden, _ = quantize_program(Program("tied", model, x), load_recipe(None))
+    assert record["annotated"]["contraction"] == record["integerized"] == record["integer_contractions"] == 2
+    assert F.cosine_similarity(torch.from_numpy(golden[0]).flatten(), model(*x).flatten(), 0) > 0.98
+    assert not m2m.convert(integer, x).opaque_calls
+    with pytest.raises(CaptureError, match="batched: .*geometry"):  # a broadcast that is not one matrix
+        quantize_program(Program("batched", Embedding((3, 20, 11)).eval(), x), load_recipe(None))
 
 
 class Layers(nn.Module):
