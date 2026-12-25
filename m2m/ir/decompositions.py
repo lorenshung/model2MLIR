@@ -1947,12 +1947,21 @@ def decompose_round(operands, meta, node_name):
     return _opaque_decomp("aten_round", operands[:1], meta, "elementwise", pattern_hint="round")
 
 
-def build_layer_norm_body(x, weight, bias, *, eps, k):
+def _nan_from_second(args, _elem):
+    from xdsl.dialects.arith import CmpfOp, SelectOp
+
+    nan = CmpfOp(args[1], args[1], "uno")
+    pick = SelectOp(nan.result, args[1], args[0])
+    return [nan, pick], pick.result
+
+
+def build_layer_norm_body(x, weight, bias, *, eps, k, statistics=False):
     """Pure layer-norm lowering (mean/var/normalize + optional affine) on SSA tensors.
 
     Single source of truth for layer_norm: called by ``decompose_native_layer_norm`` (the
     standard path) and by the high-level expansion pass. ``weight``/``bias`` may be None;
-    ``k`` is the number of trailing normalized dims. Returns ``(ops, result_ssa)`` or None."""
+    ``k`` is the number of trailing normalized dims. Returns ``(ops, result_ssa)`` or None.
+    With ``statistics``, the mean and the reciprocal standard deviation follow, unnarrowed."""
     from xdsl.dialects.arith import AddfOp, ConstantOp, DivfOp, MulfOp, SubfOp
     from xdsl.dialects.builtin import FloatAttr
     from xdsl.dialects.math import RsqrtOp
@@ -1976,11 +1985,11 @@ def build_layer_norm_body(x, weight, bias, *, eps, k):
             return cast[1]
 
         x_wide, weight_wide, bias_wide = widen(x), widen(weight), widen(bias)
-        built = build_layer_norm_body(x_wide, weight_wide, bias_wide, eps=eps, k=k)
+        built = build_layer_norm_body(x_wide, weight_wide, bias_wide, eps=eps, k=k, statistics=statistics)
         if built is None:
             return None
         narrow = _cast_tensor(built[1], in_shape, elem)
-        return [*wide_ops, *built[0], *narrow[0]], narrow[1]
+        return [*wide_ops, *built[0], *narrow[0]], narrow[1], *built[2:]
     rank = len(in_shape)
     dims = list(range(rank - k, rank))
     keep = list(in_shape)
@@ -2048,15 +2057,23 @@ def build_layer_norm_body(x, weight, bias, *, eps, k):
             if sh is not None:
                 ops += sh[0]
                 res = sh[1]
-    return ops, res
+    if not statistics:
+        return ops, res
+    # ATen's running mean is NaN when an infinite element comes before another one, and 0 over no elements.
+    if count:
+        settled = _elementwise([mean, var], mean.type, _nan_from_second)
+    else:
+        settled = _splat_scalar(0.0, mean.type)
+    ops += settled[0]
+    return ops, res, settled[1], rstd
 
 
 def decompose_native_layer_norm(operands, meta, node_name):
     """aten.native_layer_norm.default(input, normalized_shape, weight, bias, eps).
 
     Decomposes to mean/var/normalize/scale/shift (family: layer_norm). Returns the
-    normalized output as the primary result (getitem(_,0)); mean/rstd aux outputs are
-    folded away by the importer. Thin adapter over ``build_layer_norm_body``."""
+    normalized output as the primary result (getitem(_,0)), and mean/rstd when the program
+    reads them. Thin adapter over ``build_layer_norm_body``."""
     norm_shape = _fx_arg(meta, 1, None)
     k = len(norm_shape) if norm_shape is not None else 1
     eps = _fx_arg(meta, 4, 1e-5)
@@ -2067,20 +2084,30 @@ def decompose_native_layer_norm(operands, meta, node_name):
 
     sources = [getattr(_fx_arg(meta, i), "meta", {}).get("val") for i in (0, 2, 3)]
     built = None
+    reads = [read for read in meta["_fx_result_reads"] if read.args[1] != 0]
+    # ATen saves the statistics of a half input in f32 when a parameter is f32. Torch's exported types do not say so,
+    # and the types of further arithmetic follow from them.
+    kept = Float32Type() if any(p is not None and _t_elem(p) == Float32Type() for p in (weight, bias)) else _t_elem(x)
+    if kept != _t_elem(x) and any(user.op != "output" for read in reads for user in read.users):
+        return _opaque_decomp("aten_native_layer_norm", operands, meta, "layer_norm", pattern_hint="layer_norm")
     if (k == 1 and in_shape is not None and all(d >= 0 for d in in_shape)
             and has_default_x86_layer_norm_profile(*sources)
             and (weight is None) == (sources[1] is None) and (bias is None) == (sources[2] is None)):
-        built = default_x86_bf16_layer_norm(x, weight, bias, eps)
+        built = default_x86_bf16_layer_norm(x, weight, bias, eps, statistics=bool(reads))
     if built is None:
-        built = build_layer_norm_body(x, weight, bias, eps=eps, k=k)
+        built = build_layer_norm_body(x, weight, bias, eps=eps, k=k, statistics=bool(reads))
     if built is None:
         return _opaque_decomp("aten_native_layer_norm", operands, meta, "layer_norm", pattern_hint="layer_norm")
-    ops, res = built
+    ops, res, *saved = built
+    for i, value in enumerate(saved):
+        cast, saved[i] = _cast_tensor(value, _shape_of(value), kept)
+        ops += cast
     rid = _next_region_id("layer_norm")
     for op in ops:
         _attach_region_id(op, rid)
         op.attributes["prov.family"] = StringAttr("layer_norm")
-    return DecompResult(ops=ops, result=res, region_ids=[rid], pattern_hint="layer_norm")
+    return DecompResult(ops=ops, result=res, results=[res, *saved] if saved else [], region_ids=[rid],
+                        pattern_hint="layer_norm")
 
 
 def SplatOp_like(const_op, shape, elem, ops):

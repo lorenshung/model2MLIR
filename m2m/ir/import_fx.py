@@ -930,6 +930,7 @@ class FXImporter:
                             value = value_map[argument.name]
                             operands.append(value)
                             meta["_fx_ssa_args"][index] = value
+                meta["_fx_result_reads"] = [user for user in node.users if user.target is operator.getitem]
                 meta["_aten_target"] = target_str  # provenance: source aten op
                 try:
                     result = (decomp_fn(operands, meta, node.name) if external_rule
