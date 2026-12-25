@@ -18,7 +18,9 @@ VALUES = torch.tensor([[-70000, -129, -128, -1], [0, 2, 127, 128], [200, 256, 30
     lambda x, y: A.copy.default(x, y[1]),
     lambda x, y: A.slice_scatter.default(x, y[:, :2], 1, 1, 3, 1),
     lambda x, y: A.where.self(y.to(BOOL), x, y),
-], ids=["copy", "slice_scatter", "where"])
+    lambda x, y: A.select_scatter.default(x, y[:, 2], 1, -3),
+    lambda x, y: torch.nn.utils.rnn.pad_sequence([x, y[1:]]),
+], ids=["copy", "slice_scatter", "where", "select_scatter", "pad_sequence"])
 def test_a_source_of_another_type_is_converted(tmp_path, call, result, source):
     values = VALUES.clamp(-128, 127) if source is F32 else VALUES  # PyTorch does not define the others.
     assert_native(tmp_path, lambda x: (call(x.flip(0).to(result), x.to(source)),), values)

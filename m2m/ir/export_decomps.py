@@ -89,6 +89,11 @@ def _roll(input, shifts, dims=()):
     return input
 
 
+def _select_scatter(input, src, dim, index):
+    """The result has the type of ``input``. Torch's reference alone promotes ``input`` and ``src``."""
+    return torch._refs.select_scatter(input, src.to(input.dtype), dim, index)
+
+
 def _diagonal_scatter(input, src, offset=0, dim1=0, dim2=1):
     planes = input.movedim((dim1, dim2), (-2, -1))
     columns = planes.size(-1)
@@ -299,6 +304,7 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.dropout.default: _dropout,
     _aten.chunk.default: _chunk,
     _aten.roll.default: _roll,
+    _aten.select_scatter.default: _select_scatter,
     _aten.diagonal_scatter.default: _diagonal_scatter,
     _aten.convolution_backward.default: _convolution_backward,
     **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
