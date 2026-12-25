@@ -66,6 +66,7 @@ def FlatSymbolRefAttr_ref(name: str) -> FlatSymbolRefAttr:
 from xdsl.ir import Attribute, Block, BlockArgument, Operation, Region, SSAValue
 from xdsl.printer import Printer
 
+from m2m.ir import unsigned
 from m2m.ir.decompositions import (
     DECOMPOSITION_TABLE,
     DecompFn,
@@ -876,14 +877,9 @@ class FXImporter:
 
             # Resolve operands. Flatten list/tuple args (e.g. cat/stack take a tensor
             # list as their first arg) so the decomposition sees all tensor operands.
-            operands: list[SSAValue] = []
-            for arg in node.args:
-                if hasattr(arg, "name") and arg.name in value_map:
-                    operands.append(value_map[arg.name])
-                elif isinstance(arg, (list, tuple)):
-                    for sub in arg:
-                        if hasattr(sub, "name") and sub.name in value_map:
-                            operands.append(value_map[sub.name])
+            sources = [arg for args in node.args for arg in (args if isinstance(args, (list, tuple)) else (args,))
+                       if hasattr(arg, "name") and arg.name in value_map]
+            operands: list[SSAValue] = [value_map[arg.name] for arg in sources]
 
             # Try decomposition table first
             external_rule = target_str in self.dynamic_decompositions
@@ -939,7 +935,8 @@ class FXImporter:
                             meta["_fx_ssa_args"][index] = value
                 meta["_aten_target"] = target_str  # provenance: source aten op
                 try:
-                    result = decomp_fn(operands, meta, node.name)
+                    result = (decomp_fn(operands, meta, node.name) if external_rule
+                              else unsigned.decompose(decomp_fn, operands, sources, meta, node.name))
                 except (IndexError, KeyError, TypeError) as decomp_err:
                     if external_rule:
                         raise ValueError(f"Out-of-tree decomposition {target_str} failed at {node.name}") from decomp_err
