@@ -1054,6 +1054,8 @@ def decompose_permute(
         and dims is not None
         and all(d >= 0 for d in result_shape)
     ):
+        if not dims:  # MLIR has no permutation of no dimensions
+            return DecompResult(ops=[], result=operands[0], region_ids=[], pattern_hint="permute")
         elem = operand_type.element_type
         result_type = TensorType(elem, result_shape)
         empty = _make_empty(result_type)
