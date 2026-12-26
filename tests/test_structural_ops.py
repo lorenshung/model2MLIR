@@ -51,7 +51,8 @@ MOVES = {
     "pad": lambda x: (F.pad(x, (1, 2, 0, 1), value=3), F.pad(x, (-1, 2, 1, -1), value=1),
                       aten.constant_pad_nd.default(x, [1, 0], value=2)),
     "copy": lambda x: (aten.view_copy(x, [-1]), aten.select_copy(x, 1, 2), aten.slice_copy(x, 2, 1, 5, 2),
-                       aten.permute_copy(x, [2, 0, 1]), aten.narrow_copy(x, 1, 1, 2), aten.detach_copy(x),
+                       aten.permute_copy(x, [2, 0, 1]), aten.permute_copy(x[1, 2, 3], []),
+                       aten.narrow_copy(x, 1, 1, 2), aten.detach_copy(x),
                        aten.as_strided_copy(x, [2, 2], [4, 1], 1), aten.diagonal_copy(x),
                        *aten.split_copy(x, 2, 1), *aten.unbind_copy(x)),
 }

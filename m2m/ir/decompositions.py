@@ -16,6 +16,7 @@ import contextlib
 import contextvars
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, NamedTuple
 
 from xdsl.dialects.builtin import (
@@ -27,9 +28,11 @@ from xdsl.dialects.builtin import (
     i64,
 )
 from xdsl.dialects.linalg import MatmulOp, TransposeOp
+from xdsl.dialects.math import Atan2Op
 from xdsl.dialects.tensor import EmptyOp
 from xdsl.ir import Operation, SSAValue
 
+from m2m.ir import cpu_random, indexing, pooling
 from m2m.ir.float_storage import lower_decode, lower_encode
 
 _CONV_LOWERINGS = ("auto", "direct", "grouped_direct", "im2col")
@@ -699,9 +702,9 @@ def _binary_elementwise(operands, meta, op_name, scalar_build):
     elem = _element_type_from_meta(meta)
     result_elem = elem
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
-    # Framework mul/div keep a Python scalar, or a 0-D second operand, at opmath precision.
+    # Framework mul/div keep a Python scalar, or a 0-D second operand of a half tensor, at opmath precision.
     # Add/sub instead round the scalar to the tensor dtype before arithmetic.
-    if ((len(operands) == 1 or _shape_of(operands[1]) == []) and op_name in {"mul", "div"}
+    if ((len(operands) == 1 or _shape_of(operands[1]) == [] and _t_elem(operands[0]) == elem) and op_name in {"mul", "div"}
             and isinstance(elem, (BFloat16Type, Float16Type))):
         elem = f32
     result_type = TensorType(elem, out_shape)
@@ -1051,6 +1054,8 @@ def decompose_permute(
         and dims is not None
         and all(d >= 0 for d in result_shape)
     ):
+        if not dims:  # MLIR has no permutation of no dimensions
+            return DecompResult(ops=[], result=operands[0], region_ids=[], pattern_hint="permute")
         elem = operand_type.element_type
         result_type = TensorType(elem, result_shape)
         empty = _make_empty(result_type)
@@ -5944,15 +5949,15 @@ def decompose_bitwise_and(operands, meta, node_name):
                           pattern_hint="bitwise_and")
 
 
-def decompose_bitwise_xor(operands, meta, node_name):
-    """Tensor/Tensor XOR with exact Boolean or supported integer promotion."""
+def decompose_bitwise_xor(operands, meta, node_name, op_name="XOrIOp", hint="bitwise_xor"):
+    """Tensor/Tensor XOR, or ``op_name``, with exact Boolean or supported integer promotion."""
     import torch
-    from xdsl.dialects.arith import XOrIOp
+    import xdsl.dialects.arith as _A
     from xdsl.dialects.builtin import IntegerType
 
     def opaque():
         return _opaque_decomp(_opaque_name(meta, node_name), operands[:2], meta, "bitwise",
-                              pattern_hint="bitwise_xor")
+                              pattern_hint=hint)
 
     if len(operands) != 2 or any(
         not isinstance(operand.type, TensorType)
@@ -5986,13 +5991,13 @@ def decompose_bitwise_xor(operands, meta, node_name):
         return opaque()
 
     def build(args, _out_elem):
-        op = XOrIOp(args[0], args[1])
+        op = getattr(_A, op_name)(args[0], args[1])
         return [op], op.results[0]
 
     real = _pointwise(operands, meta, build, family="bitwise", promote=promote)
     if real is None:
         return opaque()
-    real.pattern_hint = "bitwise_xor"
+    real.pattern_hint = hint
     return real
 
 
@@ -6494,7 +6499,7 @@ def decompose_index_put(operands, meta, node_name):
     if self_shape is None or any(d < 0 for d in self_shape) \
             or not isinstance(mask.type, TensorType) \
             or not isinstance(mask.type.element_type, IntegerType) or mask.type.element_type.width.data != 1 \
-            or _shape_of(mask) != self_shape:
+            or _shape_of(mask) != self_shape or _fx_arg(meta, 3, False):
         return _opaque_decomp("aten_index_put", operands[:1], meta, "scatter", pattern_hint="index_put")
 
     from xdsl.dialects.arith import AddiOp, ConstantOp
@@ -8363,6 +8368,48 @@ for _k in ("eq", "ne", "lt", "le", "gt", "ge"):
 for _view, _overload in (("detach", "default"), ("select", "int"), ("slice", "Tensor"), ("split", "Tensor"),
                          ("view", "default"), ("view", "dtype")):
     DECOMPOSITION_TABLE[f"aten.{_view}_copy.{_overload}"] = DECOMPOSITION_TABLE[f"aten.{_view}.{_overload}"]
+for _lowerings in (cpu_random.RANDOM, indexing.LOWERINGS, pooling.LOWERINGS):
+    DECOMPOSITION_TABLE.update(_lowerings)
+
+
+def _fmod_build(args, out_elem):
+    from xdsl.dialects.arith import CmpiOp, ConstantOp, RemSIOp, SelectOp
+    from xdsl.dialects.builtin import IntegerAttr, IntegerType
+
+    from m2m.ir.text import RemFOp
+
+    if not isinstance(out_elem, IntegerType):
+        return _bin_build(RemFOp)(args, out_elem)
+    # A divisor of 1 leaves the same zero as -1, for which arith.remsi overflows on the lowest integer.
+    one, minus_one = (ConstantOp(IntegerAttr(value, out_elem)) for value in (1, -1))
+    overflows = CmpiOp(args[1], minus_one.result, "eq")
+    divisor = SelectOp(overflows.result, one.result, args[1])
+    rest = RemSIOp(args[0], divisor.result)
+    return [one, minus_one, overflows, divisor, rest], rest.result
+
+
+def _make_signed_binary(hint, scalar_build):
+    """Promotion inside the body extends the sign, so an unsigned operand is refused."""
+
+    def f(operands, meta, node_name):
+        unsigned = _reads_unsigned(meta, 0) or _reads_unsigned(meta, 1)
+        real = None if unsigned else _binary_elementwise(operands, meta, hint, scalar_build)
+        return real or _opaque_decomp(_opaque_name(meta, node_name), operands[:2], meta, "elementwise",
+                                      pattern_hint=hint)
+
+    return f
+
+
+# Elementwise operators whose other overloads ``scalar_decomps`` rewrites into these.
+DECOMPOSITION_TABLE.update({
+    **{f"aten.{_hint}.default": _make_math_unary(_op, _hint) for _hint, _op in {
+        "acos": "AcosOp", "acosh": "AcoshOp", "asin": "AsinOp", "asinh": "AsinhOp", "atan": "AtanOp",
+        "atanh": "AtanhOp", "cosh": "CoshOp", "erf": "ErfOp", "expm1": "ExpM1Op", "log10": "Log10Op",
+        "log1p": "Log1pOp", "sinh": "SinhOp", "tan": "TanOp", "trunc": "TruncOp"}.items()},
+    "aten.atan2.default": _make_signed_binary("atan2", _bin_build(Atan2Op)),
+    "aten.bitwise_or.Tensor": partial(decompose_bitwise_xor, op_name="OrIOp", hint="bitwise_or"),
+    "aten.fmod.Tensor": _make_signed_binary("fmod", _fmod_build),
+})
 
 
 __all__ = [

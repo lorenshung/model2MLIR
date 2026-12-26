@@ -15,6 +15,7 @@ CALLS = {
     "trapezoid": lambda x: (torch.trapezoid(x, x.flip(0)),),
     "scalar_tensor": lambda x: (x / x[0, 0, 0, 0].float(), x * x[0, 0, 0, 1].double(), x[0, 0, 0, 2].float() * x,
                                 x[0, 0, 0, 3].float() / x, x + x[0, 0, 0, 4].float(), x * 1001),
+    "integer_and_scalar_tensor": lambda x: (torch.arange(5000) * x[0, 0, 0, 0], torch.arange(5000) / x[0, 0, 0, 1]),
     "addmm": lambda x: (torch.addmm(x[0, 0], x[0, 1], x[0, 2, :8]),
                         torch.addmm(x[0, 0, 0], x[0, 1], x[0, 2, :8], beta=0.5, alpha=-3)),
     "gradient": lambda x: torch.gradient(x[0, 0], spacing=(x[0, 1, :, 0].float(), x[0, 1, 0].float())),

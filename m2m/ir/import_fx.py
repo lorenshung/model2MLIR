@@ -67,6 +67,7 @@ from xdsl.ir import Attribute, Block, BlockArgument, Operation, Region, SSAValue
 from xdsl.printer import Printer
 
 from m2m.ir import unsigned
+from m2m.ir.cpu_random import CpuRandom
 from m2m.ir.decompositions import (
     DECOMPOSITION_TABLE,
     DecompFn,
@@ -104,7 +105,7 @@ _reg("select", "where")
 _reg("minmax", "maximum", "minimum", "minmax")
 _reg("logical", "logical_and", "logical_not")
 _reg("bitwise", "bitwise_and", "bitwise_xor", "bitwise_not", "bitwise_right_shift")
-_reg("reduce", "reduce", "reduce_sum", "reduce_mean", "sum", "mean", "any", "bool_reduce")
+_reg("reduce", "reduce", "reduce_sum", "reduce_mean", "reduce_prod", "sum", "mean", "any", "bool_reduce")
 _reg("arg_reduce", "aten_min_dim", "aten_max_dim", "aten_argmin", "aten_argmax")
 _reg("contraction", "matmul", "batch_matmul", "int_matmul", "addmm", "linear",
      "conv2d", "convolution", "convolution_im2col_matmul",
@@ -116,12 +117,13 @@ _reg("attention", "sdpa")
 _reg("layout", "view", "reshape", "unsqueeze", "squeeze", "flatten", "permute",
      "transpose", "expand", "slice", "select", "slice_scatter", "split", "repeat",
      "pad", "flip", "diagonal", "unfold", "as_strided")
-_reg("pool", "max_pool2d", "avg_pool", "col2im")
+_reg("pool", "max_pool", "max_pool2d", "avg_pool", "col2im")
 _reg("concat", "cat", "concat")
 _reg("gather_scatter", "gather", "embedding", "embedding_lookup", "index_gather",
-     "mask_gather", "index_put", "mask_scatter")
+     "mask_gather", "index_put", "mask_scatter", "scatter", "nonzero")
 _reg("scan", "cumsum")
 _reg("search", "bucketize")
+_reg("random", "rand", "randn", "randperm", "native_dropout")
 _reg("quantize", "quantize_per_tensor", "quantize_per_channel", "quantize_per_group",
      "dequantize_per_tensor", "dequantize_per_channel", "dequantize_per_group",
      "choose_qparams_per_tensor", "choose_qparams_per_channel", "dequantize", "quant_param")
@@ -372,6 +374,7 @@ class FXImporter:
     explicit_blackboxes: set[str] = field(default_factory=set)
     dynamic_decompositions: dict[str, DecompFn] = field(default_factory=dict)
     func_name: str = "forward"
+    loop_body: bool = False
     values: dict[str, SSAValue] = field(default_factory=dict, init=False, repr=False)
     operations: dict[Operation, str] = field(default_factory=dict, init=False, repr=False)
 
@@ -432,7 +435,7 @@ class FXImporter:
                 return False
             carried_types = [v.type for v in carried_ssa]
 
-            sub = FXImporter(allow_opaque_fallback=self.allow_opaque_fallback)
+            sub = FXImporter(allow_opaque_fallback=self.allow_opaque_fallback, loop_body=True)
             fake_ep = SimpleNamespace(graph=body_gm.graph, graph_module=body_gm,
                                       graph_signature=getattr(body_gm, "graph_signature", None))
             sub_mod = sub.import_graph(fake_ep)
@@ -520,6 +523,7 @@ class FXImporter:
         """Convert an ExportedProgram's FX graph to an xDSL module."""
         reset_region_counters()
         self._pending_extern_funcs = []
+        random = None if self.loop_body else CpuRandom()  # A loop would repeat the draws of its first iteration.
         graph = exported_program.graph
         nodes = list(graph.nodes)
         self.operations = {}
@@ -751,28 +755,6 @@ class FXImporter:
                           and (dtype is None or known_type.element_type == _torch_dtype_to_xdsl(dtype)))
                 if proven:
                     continue
-            if target_str == "aten.max_pool2d_with_indices.default":
-                # This decomposition emits only the value tensor. Torch export
-                # represents even value-only pooling as a tuple op followed by
-                # getitem(_, 0); its indices result may be omitted ONLY when
-                # that result is dead. A live getitem(_, 1), or a direct tuple
-                # consumer, must not silently become a value-only function.
-                for user in node.users:
-                    pool_getitem = (
-                        user.op == "call_function"
-                        and user.target is operator.getitem
-                        and len(user.args) == 2
-                        and not user.kwargs
-                        and user.args[0] is node
-                    )
-                    if pool_getitem and (user.args[1] == 0 or (user.args[1] == 1 and not user.users)):
-                        continue
-                    self.diagnostics.append(ImportDiagnostic(
-                        fx_node=node.name,
-                        level="error",
-                        message="live max_pool2d indices are unsupported by the value-only decomposition",
-                    ))
-                    break
             # P21: lower a torch.while_loop HOP to scf.for (loop-preserving capture). Additive — only
             # fires for while_loop nodes; on any failure falls through (no loop emitted) without affecting
             # the existing per-node path below.
@@ -931,6 +913,7 @@ class FXImporter:
                             operands.append(value)
                             meta["_fx_ssa_args"][index] = value
                 meta["_fx_result_reads"] = [user for user in node.users if user.target is operator.getitem]
+                meta["_random"] = random
                 meta["_aten_target"] = target_str  # provenance: source aten op
                 try:
                     result = (decomp_fn(operands, meta, node.name) if external_rule

@@ -13,6 +13,9 @@ from typing import Any
 
 import torch
 
+from m2m.ir import indexing, pooling
+from m2m.ir.scalar_decomps import SCALAR_DECOMPOSITIONS
+
 _aten = torch.ops.aten
 _HALF = (torch.float16, torch.bfloat16)
 
@@ -118,8 +121,10 @@ def _moments(x, dim, correction, keepdim):
     if dims:
         squares = squares.sum(dims, keepdim)
         mean = mean if keepdim else mean.squeeze(dims)
-    # ATen updates its mean one element at a time, so an infinite element followed by any other gives NaN.
-    mean = torch.where(squares != squares, squares, mean)
+        # ATen updates its mean one element at a time, so an infinite element followed by any other gives NaN.
+        position = torch.arange(count).reshape([x.size(d) if d in dims else 1 for d in range(x.dim())])
+        spoiled = torch.where(position < count - 1, wide - wide, 0).sum(dims, keepdim)
+        mean = torch.where(spoiled != spoiled, spoiled, mean)
     freedom = max(count - (1 if correction is None else correction), 0) if count else 0
     return squares / freedom, mean.to(x.dtype)
 
@@ -382,6 +387,9 @@ _GAP_DECOMPS: dict[Any, Any] = {
     _aten.native_group_norm.default: _native_group_norm,
     **torch._decomp.get_decompositions([_aten.as_strided_copy.default, _aten.narrow_copy.default,
                                         _aten.permute_copy.default, _aten.unbind_copy.int]),
+    **SCALAR_DECOMPOSITIONS,
+    **indexing.DECOMPOSITIONS,
+    **pooling.DECOMPOSITIONS,
 }
 
 
