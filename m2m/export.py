@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from m2m.ir.export_decomps import export_gap_decompositions, inline_set_grad_hops
+from m2m.ir.export_decomps import enables_autocast, export_gap_decompositions, inline_set_grad_hops
 
 _HOP_FIXPOINT_LIMIT = 8
 # Export errors that strict mode raises for valid inference programs (for example
@@ -172,7 +172,10 @@ def prepare_program(model: Any, example_inputs: tuple[Any, ...]) -> Any:
     """Return a decomposed, flat ``ExportedProgram`` ready for the FX importer."""
     exported = model if is_exported_program(model) else export_module(model, example_inputs)
     exported.validate()
-    _inline_grad_regions(exported)
+    # An autocast region casts its operands when it runs. Decomposition runs it and records the casts.
+    if not any(enables_autocast(node) for module in exported.graph_module.modules()
+               if isinstance(module, torch.fx.GraphModule) for node in module.graph.nodes):
+        _inline_grad_regions(exported)
     _drop_submodule_call_signatures(exported)
     prepared = exported.run_decompositions(_decomposition_table(exported))
     _inline_grad_regions(prepared)

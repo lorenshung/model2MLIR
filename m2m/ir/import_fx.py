@@ -55,6 +55,7 @@ from xdsl.dialects.builtin import (
     TensorType,
 )
 from xdsl.dialects.func import CallOp, FuncOp, ReturnOp
+from xdsl.dialects.linalg import YieldOp
 
 
 def FlatSymbolRefAttr_ref(name: str) -> FlatSymbolRefAttr:
@@ -65,10 +66,12 @@ def FlatSymbolRefAttr_ref(name: str) -> FlatSymbolRefAttr:
 from xdsl.ir import Attribute, Block, BlockArgument, Operation, Region, SSAValue
 from xdsl.printer import Printer
 
+from m2m.ir import unsigned
 from m2m.ir.decompositions import (
     DECOMPOSITION_TABLE,
     DecompFn,
     reset_region_counters,
+    without_empty_slices,
 )
 
 
@@ -818,11 +821,8 @@ class FXImporter:
             # producer was decomposed to a single-tensor representative
             # (the primary output, index 0), so:
             # - ``getitem(_, 0)`` → resolve to the producer's tensor.
-            # - ``getitem(_, k)`` for ``k > 0`` → drop the node entirely
-            #   (auxiliary outputs that user code typically doesn't
-            #   reference; if anything DOES reference them, it'll fail
-            #   loudly downstream — preferable to emitting an opaque
-            #   ``<built-in function getitem>`` op no provider can match).
+            # - ``getitem(_, k)`` for ``k > 0`` → drop the node, or refuse the
+            #   program if anything reads it. An opaque producer is refused as such.
             # Acceptance per REQ-020: ``<built-in function getitem>``
             # never appears in payload.mlir.
             # Multi-output ops (split/unbind): getitem(node, i) -> the i-th real output.
@@ -857,9 +857,9 @@ class FXImporter:
                         )
                     )
                 else:
-                    # Drop the auxiliary getitem; no IR emission, no
-                    # value_map entry. Consumers that reference this
-                    # node will surface as missing operands downstream.
+                    if node.users and not isinstance(value_map[node.args[0].name].owner, CallOp):
+                        raise ValueError(f"result {idx} of {node.args[0].target} is read, "
+                                         "but only its first result is lowered")
                     self.diagnostics.append(
                         ImportDiagnostic(
                             fx_node=node.name,
@@ -874,14 +874,9 @@ class FXImporter:
 
             # Resolve operands. Flatten list/tuple args (e.g. cat/stack take a tensor
             # list as their first arg) so the decomposition sees all tensor operands.
-            operands: list[SSAValue] = []
-            for arg in node.args:
-                if hasattr(arg, "name") and arg.name in value_map:
-                    operands.append(value_map[arg.name])
-                elif isinstance(arg, (list, tuple)):
-                    for sub in arg:
-                        if hasattr(sub, "name") and sub.name in value_map:
-                            operands.append(value_map[sub.name])
+            sources = [arg for args in node.args for arg in (args if isinstance(args, (list, tuple)) else (args,))
+                       if hasattr(arg, "name") and arg.name in value_map]
+            operands: list[SSAValue] = [value_map[arg.name] for arg in sources]
 
             # Try decomposition table first
             external_rule = target_str in self.dynamic_decompositions
@@ -935,9 +930,11 @@ class FXImporter:
                             value = value_map[argument.name]
                             operands.append(value)
                             meta["_fx_ssa_args"][index] = value
+                meta["_fx_result_reads"] = [user for user in node.users if user.target is operator.getitem]
                 meta["_aten_target"] = target_str  # provenance: source aten op
                 try:
-                    result = decomp_fn(operands, meta, node.name)
+                    result = (decomp_fn(operands, meta, node.name) if external_rule
+                              else unsigned.decompose(decomp_fn, operands, sources, meta, node.name))
                 except (IndexError, KeyError, TypeError) as decomp_err:
                     if external_rule:
                         raise ValueError(f"Out-of-tree decomposition {target_str} failed at {node.name}") from decomp_err
@@ -959,6 +956,7 @@ class FXImporter:
                             raise ValueError(f"Out-of-tree decomposition {target_str} has a conflicting primary result")
                         if len(actual) == 1 and result.result is None:
                             result.result = actual[0]
+                    without_empty_slices(result)
                     verify_err = None
                     try:
                         for op in result.ops:
@@ -969,6 +967,10 @@ class FXImporter:
                             if isinstance(op, CallOp):
                                 continue
                             op.verify()
+                            for end in op.walk():  # xDSL does not compare these types
+                                if isinstance(end, YieldOp) and [v.type for v in end.operands] != [
+                                        r.type.element_type for r in end.parent_op().results]:
+                                    raise TypeError(f"{end.parent_op().name} yields another type than its result")
                     except Exception as verr:  # noqa: BLE001
                         if external_rule:
                             raise ValueError(f"Out-of-tree decomposition {target_str} emitted invalid IR") from verr

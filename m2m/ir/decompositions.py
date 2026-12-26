@@ -354,14 +354,20 @@ def _cast_scalar_arg(x, dst, *, source_unsigned=False):
     return [op], op.results[0]
 
 
-def _cast_tensor(x: SSAValue, shape, dst_elem):
+def _reads_unsigned(meta, position):
+    """Whether the FX argument at ``position`` is an unsigned tensor, which signless MLIR types cannot tell."""
+    value = getattr(_fx_arg(meta, position), "meta", {}).get("val")
+    return str(getattr(value, "dtype", "")) == "torch.uint8"
+
+
+def _cast_tensor(x: SSAValue, shape, dst_elem, *, source_unsigned=False):
     """Elementwise cast a whole tensor to ``dst_elem`` (family ``cast``). Returns
     ``(ops, result_ssa)`` or ``None`` if shapes are dynamic. A no-op (``([], x)``)
     when the element type already matches."""
     if x.type.element_type == dst_elem:  # type: ignore[union-attr]
         return [], x
     rt = TensorType(dst_elem, list(shape))
-    return _elementwise([x], rt, lambda args, oe: _cast_scalar_arg(args[0], oe))
+    return _elementwise([x], rt, lambda args, oe: _cast_scalar_arg(args[0], oe, source_unsigned=source_unsigned))
 
 
 def _elementwise(
@@ -693,9 +699,9 @@ def _binary_elementwise(operands, meta, op_name, scalar_build):
     elem = _element_type_from_meta(meta)
     result_elem = elem
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
-    # Framework mul/div keep Python scalar coefficients at opmath precision.
+    # Framework mul/div keep a Python scalar, or a 0-D second operand, at opmath precision.
     # Add/sub instead round the scalar to the tensor dtype before arithmetic.
-    if (len(operands) == 1 and op_name in {"mul", "div"}
+    if ((len(operands) == 1 or _shape_of(operands[1]) == []) and op_name in {"mul", "div"}
             and isinstance(elem, (BFloat16Type, Float16Type))):
         elem = f32
     result_type = TensorType(elem, out_shape)
@@ -1048,7 +1054,7 @@ def decompose_permute(
         elem = operand_type.element_type
         result_type = TensorType(elem, result_shape)
         empty = _make_empty(result_type)
-        perm = DenseArrayBase.from_list(i64, [int(d) for d in dims])
+        perm = DenseArrayBase.from_list(i64, [int(d) % len(dims) for d in dims])
         transpose = _storage_transpose(
             input=operands[0], init=empty.results[0], permutation=perm, result=result_type
         )
@@ -1332,14 +1338,18 @@ def decompose_addmm(
 ) -> DecompResult:
     """Decompose aten.addmm.default(bias, mat1, mat2, ...) -> matmul + bias add."""
 
-    from xdsl.dialects.builtin import BFloat16Type, Float16Type, IntegerType
+    from xdsl.dialects.builtin import IntegerType
     from xdsl.dialects.func import CallOp
 
-    if isinstance(_t_elem(operands[1]), IntegerType):
+    result_elem = _t_elem(operands[1])
+    if isinstance(result_elem, IntegerType):
         return _decompose_integer_addmm(operands, meta)
+    elem = _opmath(result_elem)
     val: Any = meta["val"]
-    result_type = TensorType(_t_elem(operands[1]), _static_shape(val.shape))
-    ops: list[Operation] = []
+    result_type = TensorType(elem, _static_shape(val.shape))
+    casts = [_cast_tensor(operand, _shape_of(operand), elem) for operand in operands]
+    ops: list[Operation] = [op for cast, _ in casts for op in cast]
+    operands = [value for _, value in casts]
     region_ids: list[str] = []
 
     mm_empty = _make_empty(result_type)
@@ -1360,11 +1370,8 @@ def decompose_addmm(
 
     out_shape = _static_shape(val.shape)
     mm_res = matmul.results[0]
-    elem = result_type.element_type
     options = meta.get("_fx_kwargs", {})
     alpha, beta = options.get("alpha", 1), options.get("beta", 1)
-    if (alpha, beta) != (1, 1) and isinstance(elem, (BFloat16Type, Float16Type)):
-        return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
     mb = _broadcast_map(_shape_of(operands[0]) or [], out_shape)
     if mb is not None and _t_elem(operands[0]) == elem and not any(d < 0 for d in out_shape):
         em = _elementwise(
@@ -1378,7 +1385,10 @@ def decompose_addmm(
                 _attach_region_id(op, add_rid)
             region_ids.append(add_rid)
             ops.extend(add_ops)
-            return DecompResult(ops=ops, result=res, region_ids=region_ids, pattern_hint="addmm")
+            narrow, res = _cast_tensor(res, out_shape, result_elem)
+            for op in (*(op for cast, _ in casts for op in cast), *narrow):
+                _attach_region_id(op, add_rid)
+            return DecompResult(ops=[*ops, *narrow], result=res, region_ids=region_ids, pattern_hint="addmm")
 
     if (alpha, beta) != (1, 1):
         return _opaque_decomp("aten_addmm", operands, meta, "matmul", pattern_hint="addmm")
@@ -1475,45 +1485,114 @@ def _opaque_decomp(
     )
 
 
-def _matmul_opmath_inputs(a, b, elem):
-    """Half contractions multiply and accumulate in f32, then narrow once."""
+def _opmath(elem):
+    """The type ATen computes in: half values are added, multiplied and divided in f32 and rounded once."""
     from xdsl.dialects.builtin import BFloat16Type, Float16Type, f32
 
-    if isinstance(elem, (BFloat16Type, Float16Type)):
-        aops, a = _cast_tensor(a, _shape_of(a), f32)
-        bops, b = _cast_tensor(b, _shape_of(b), f32)
-        return [*aops, *bops], a, b, f32
-    return [], a, b, elem
+    return f32 if isinstance(elem, (BFloat16Type, Float16Type)) else elem
+
+
+def _matmul_opmath_inputs(a, b, elem):
+    """Half contractions multiply and accumulate in f32, then narrow once."""
+    elem = _opmath(elem)
+    aops, a = _cast_tensor(a, _shape_of(a), elem)
+    bops, b = _cast_tensor(b, _shape_of(b), elem)
+    return [*aops, *bops], a, b, elem
 
 
 def _integer_product_input(value):
-    """Recover an exact elementwise extension to express operand promotion inside the dot."""
-    from xdsl.ir.affine import AffineMap
-    original = value
-    while True:
-        owner = value.owner
-        if (getattr(owner, "name", None) != "linalg.generic" or len(owner.inputs) != 1
-                or len(owner.outputs) != 1 or len(owner.results) != 1 or not isinstance(value.type, TensorType)):
-            break
-        source = owner.inputs[0]
-        shape = value.type.get_shape()
-        identity = AffineMap.identity(len(shape))
-        if (not isinstance(source.type, TensorType) or source.type.get_shape() != shape
-                or len(owner.iterator_types) != len(shape) or any(i.data.value != "parallel" for i in owner.iterator_types)
-                or any(m.data != identity for m in owner.indexing_maps)):
-            break
-        block = owner.body.block
-        body = list(block.ops)
-        if (len(body) == 1 and body[0].name == "linalg.yield" and body[0].operands[0] is block.args[0]
-                and source.type == value.type):
-            value = source
+    """The operand before an exact integer extension, so that the product can extend it, and that extension.
+
+    The extension may come before moves of whole elements. Returns ``(ops, source, extension)``, where ``ops`` repeat
+    those moves on the unextended elements. Without an extension, the operand itself and None.
+    """
+    moves, source = [], value
+    while (step := _moved_from(source)) is not None:
+        moves.append(source.owner)
+        source = step
+    if (step := _extended_from(source)) is None:
+        return [], value, None
+    extension, ops, moved = source.owner.body.block.first_op, [], step
+    for move in reversed(moves):
+        copied, moved = _move_again(move, moved)
+        ops += copied
+    return ops, moved, type(extension)
+
+
+def without_empty_slices(result):
+    """Drop the slices that move no element. MLIR has no legal offset at the end of an axis, or on an empty one."""
+    kept, replaced = [], {}
+    for op in result.ops:
+        moved = {"tensor.extract_slice": op.results, "tensor.insert_slice": op.operands}.get(op.name)
+        if not moved or 0 not in moved[0].type.get_shape():
+            kept.append(op)
             continue
-        if (len(body) == 2 and body[0].name in {"arith.extsi", "arith.extui"}
-                and body[0].operands[0] is block.args[0] and body[1].name == "linalg.yield"
-                and body[1].operands[0] is body[0].results[0]):
-            return source, type(body[0])
-        break
-    return original, None
+        value = op.operands[1] if op.name == "tensor.insert_slice" else _make_empty(op.results[0].type).results[0]
+        if op.name == "tensor.extract_slice":
+            kept.append(value.owner)
+        op.results[0].replace_all_uses_with(value)
+        replaced[op.results[0]] = value
+        op.drop_all_references()
+    result.ops = kept
+    result.result = replaced.get(result.result, result.result)
+    result.results = [replaced.get(value, value) for value in result.results] if result.results else result.results
+
+
+def _elementwise_copy(owner):
+    """Whether this generic reads one operand and writes one result, element by element, with an identity result map."""
+    from xdsl.ir.affine import AffineMap
+
+    return (getattr(owner, "name", None) == "linalg.generic" and len(owner.inputs) == 1 and len(owner.results) == 1
+            and all(i.data.value == "parallel" for i in owner.iterator_types)
+            and owner.indexing_maps.data[1].data == AffineMap.identity(len(owner.iterator_types)))
+
+
+def _moved_from(value):
+    """The operand whose elements this value only moves, or None."""
+    owner = value.owner
+    if getattr(owner, "name", None) in ("tensor.collapse_shape", "tensor.expand_shape"):
+        return owner.operands[0]
+    if getattr(owner, "name", None) == "linalg.transpose":
+        return owner.inputs[0]
+    if _elementwise_copy(owner):
+        block = owner.body.block
+        if len(block.ops) == 1 and block.first_op.operands[0] is block.args[0]:
+            return owner.inputs[0]
+    return None
+
+
+def _extended_from(value):
+    """The operand that this value extends element by element, or None."""
+    owner = value.owner
+    if not _elementwise_copy(owner) or owner.indexing_maps.data[0].data != owner.indexing_maps.data[1].data:
+        return None
+    block = owner.body.block
+    extends = (len(block.ops) == 2 and block.first_op.name in {"arith.extsi", "arith.extui"}
+               and block.first_op.operands[0] is block.args[0] and block.last_op.operands[0] is block.first_op.results[0])
+    return owner.inputs[0] if extends else None
+
+
+def _move_again(move, source):
+    """The same move for the elements of ``source``: ``(ops, result)``."""
+    from xdsl.dialects.linalg import GenericOp, YieldOp
+    from xdsl.ir import Block, Region
+
+    element = source.type.element_type
+    result_type = TensorType(element, move.results[0].type.get_shape())
+    if move.name in ("tensor.collapse_shape", "tensor.expand_shape"):
+        again = type(move).create(operands=[source], result_types=[result_type], properties=dict(move.properties),
+                                  attributes=dict(move.attributes))
+        return [again], again.results[0]
+    empty = _make_empty(result_type)
+    if move.name == "linalg.transpose":
+        again = _storage_transpose(source, empty.results[0], move.permutation, result_type)
+    else:
+        block = Block(arg_types=[element, element])
+        block.add_op(YieldOp(block.args[0]))
+        again = GenericOp(inputs=[source], outputs=[empty.results[0]], body=Region(block),
+                          indexing_maps=move.indexing_maps, iterator_types=move.iterator_types, result_types=[result_type])
+    again.attributes.update(move.attributes)
+    return [empty, again], again.results[0]
 
 
 def _batched_matmul(a, b, *, batch_rank, transpose_b, out_shape, elem):
@@ -1543,8 +1622,8 @@ def _batched_matmul(a, b, *, batch_rank, transpose_b, out_shape, elem):
     integer = isinstance(elem, IntegerType)
     zero = ConstantOp(IntegerAttr(0, elem) if integer else FloatAttr(0.0, elem), elem)
     init = SplatOp(zero.result, [], rt)
-    a, extend_a = _integer_product_input(a) if integer else (a, None)
-    b, extend_b = _integer_product_input(b) if integer else (b, None)
+    moves_a, a, extend_a = _integer_product_input(a) if integer else ([], a, None)
+    moves_b, b, extend_b = _integer_product_input(b) if integer else ([], b, None)
     blk = Block(arg_types=[_t_elem(a), _t_elem(b), elem])
     lhs, rhs, acc_in = blk.args
     if extend_a:
@@ -1565,7 +1644,7 @@ def _batched_matmul(a, b, *, batch_rank, transpose_b, out_shape, elem):
         iterator_types=[IteratorTypeAttr(par)] * (ndim - 1) + [IteratorTypeAttr(red)],
         result_types=[rt],
     )
-    ops, result = [*prefix, zero, init, gen], gen.results[0]
+    ops, result = [*prefix, *moves_a, *moves_b, zero, init, gen], gen.results[0]
     if elem != result_elem:
         narrow, result = _cast_tensor(result, out_shape, result_elem)
         ops += narrow
@@ -1868,12 +1947,21 @@ def decompose_round(operands, meta, node_name):
     return _opaque_decomp("aten_round", operands[:1], meta, "elementwise", pattern_hint="round")
 
 
-def build_layer_norm_body(x, weight, bias, *, eps, k):
+def _nan_from_second(args, _elem):
+    from xdsl.dialects.arith import CmpfOp, SelectOp
+
+    nan = CmpfOp(args[1], args[1], "uno")
+    pick = SelectOp(nan.result, args[1], args[0])
+    return [nan, pick], pick.result
+
+
+def build_layer_norm_body(x, weight, bias, *, eps, k, statistics=False):
     """Pure layer-norm lowering (mean/var/normalize + optional affine) on SSA tensors.
 
     Single source of truth for layer_norm: called by ``decompose_native_layer_norm`` (the
     standard path) and by the high-level expansion pass. ``weight``/``bias`` may be None;
-    ``k`` is the number of trailing normalized dims. Returns ``(ops, result_ssa)`` or None."""
+    ``k`` is the number of trailing normalized dims. Returns ``(ops, result_ssa)`` or None.
+    With ``statistics``, the mean and the reciprocal standard deviation follow, unnarrowed."""
     from xdsl.dialects.arith import AddfOp, ConstantOp, DivfOp, MulfOp, SubfOp
     from xdsl.dialects.builtin import FloatAttr
     from xdsl.dialects.math import RsqrtOp
@@ -1897,11 +1985,11 @@ def build_layer_norm_body(x, weight, bias, *, eps, k):
             return cast[1]
 
         x_wide, weight_wide, bias_wide = widen(x), widen(weight), widen(bias)
-        built = build_layer_norm_body(x_wide, weight_wide, bias_wide, eps=eps, k=k)
+        built = build_layer_norm_body(x_wide, weight_wide, bias_wide, eps=eps, k=k, statistics=statistics)
         if built is None:
             return None
         narrow = _cast_tensor(built[1], in_shape, elem)
-        return [*wide_ops, *built[0], *narrow[0]], narrow[1]
+        return [*wide_ops, *built[0], *narrow[0]], narrow[1], *built[2:]
     rank = len(in_shape)
     dims = list(range(rank - k, rank))
     keep = list(in_shape)
@@ -1969,40 +2057,57 @@ def build_layer_norm_body(x, weight, bias, *, eps, k):
             if sh is not None:
                 ops += sh[0]
                 res = sh[1]
-    return ops, res
+    if not statistics:
+        return ops, res
+    # ATen's running mean is NaN when an infinite element comes before another one, and 0 over no elements.
+    if count:
+        settled = _elementwise([mean, var], mean.type, _nan_from_second)
+    else:
+        settled = _splat_scalar(0.0, mean.type)
+    ops += settled[0]
+    return ops, res, settled[1], rstd
 
 
 def decompose_native_layer_norm(operands, meta, node_name):
     """aten.native_layer_norm.default(input, normalized_shape, weight, bias, eps).
 
     Decomposes to mean/var/normalize/scale/shift (family: layer_norm). Returns the
-    normalized output as the primary result (getitem(_,0)); mean/rstd aux outputs are
-    folded away by the importer. Thin adapter over ``build_layer_norm_body``."""
+    normalized output as the primary result (getitem(_,0)), and mean/rstd when the program
+    reads them. Thin adapter over ``build_layer_norm_body``."""
     norm_shape = _fx_arg(meta, 1, None)
     k = len(norm_shape) if norm_shape is not None else 1
     eps = _fx_arg(meta, 4, 1e-5)
-    weight = operands[1] if len(operands) >= 2 and isinstance(operands[1].type, TensorType) else None
-    bias = operands[2] if len(operands) >= 3 and isinstance(operands[2].type, TensorType) else None
+    weight, bias = (meta["_fx_ssa_args"].get(i) for i in (2, 3))
     x = operands[0]
     in_shape = _shape_of(x)
     from m2m.ir.cpu_reduction import default_x86_bf16_layer_norm, has_default_x86_layer_norm_profile
 
     sources = [getattr(_fx_arg(meta, i), "meta", {}).get("val") for i in (0, 2, 3)]
     built = None
+    reads = [read for read in meta["_fx_result_reads"] if read.args[1] != 0]
+    # ATen saves the statistics of a half input in f32 when a parameter is f32. Torch's exported types do not say so,
+    # and the types of further arithmetic follow from them.
+    kept = Float32Type() if any(p is not None and _t_elem(p) == Float32Type() for p in (weight, bias)) else _t_elem(x)
+    if kept != _t_elem(x) and any(user.op != "output" for read in reads for user in read.users):
+        return _opaque_decomp("aten_native_layer_norm", operands, meta, "layer_norm", pattern_hint="layer_norm")
     if (k == 1 and in_shape is not None and all(d >= 0 for d in in_shape)
             and has_default_x86_layer_norm_profile(*sources)
             and (weight is None) == (sources[1] is None) and (bias is None) == (sources[2] is None)):
-        built = default_x86_bf16_layer_norm(x, weight, bias, eps)
+        built = default_x86_bf16_layer_norm(x, weight, bias, eps, statistics=bool(reads))
     if built is None:
-        built = build_layer_norm_body(x, weight, bias, eps=eps, k=k)
+        built = build_layer_norm_body(x, weight, bias, eps=eps, k=k, statistics=bool(reads))
     if built is None:
         return _opaque_decomp("aten_native_layer_norm", operands, meta, "layer_norm", pattern_hint="layer_norm")
-    ops, res = built
+    ops, res, *saved = built
+    for i, value in enumerate(saved):
+        cast, saved[i] = _cast_tensor(value, _shape_of(value), kept)
+        ops += cast
     rid = _next_region_id("layer_norm")
     for op in ops:
         _attach_region_id(op, rid)
         op.attributes["prov.family"] = StringAttr("layer_norm")
-    return DecompResult(ops=ops, result=res, region_ids=[rid], pattern_hint="layer_norm")
+    return DecompResult(ops=ops, result=res, results=[res, *saved] if saved else [], region_ids=[rid],
+                        pattern_hint="layer_norm")
 
 
 def SplatOp_like(const_op, shape, elem, ops):
@@ -2237,7 +2342,9 @@ def decompose_copy(operands, meta, node_name):
     """aten.copy.default(self, src) -> broadcast src to self's shape (family: copy)."""
     if len(operands) >= 2:
         src = operands[1]
-        real = _pointwise([src], meta, lambda args, oe: ([], args[0]), family="copy")
+        unsigned = _reads_unsigned(meta, 1)
+        real = _pointwise([src], meta, lambda args, oe: _cast_scalar_arg(args[0], oe, source_unsigned=unsigned),
+                          family="copy")
         if real is not None:
             return real
     return _opaque_decomp("aten_copy", operands[:1], meta, "copy", pattern_hint="copy")
@@ -2288,11 +2395,13 @@ def decompose_slice_scatter(operands, meta, node_name):
 
     from xdsl.dialects.tensor import InsertSliceOp
 
+    casts, src = _cast_tensor(src, ss, inp.type.element_type, source_unsigned=_reads_unsigned(meta, 1))
     op = InsertSliceOp.from_static_parameters(src, inp, offsets, ss, strides)
     rid = _next_region_id("slice_scatter")
-    _attach_region_id(op, rid)
-    op.attributes["prov.family"] = StringAttr("slice")
-    return DecompResult(ops=[op], result=op.results[0], region_ids=[rid], pattern_hint="slice_scatter")
+    for each in (*casts, op):
+        _attach_region_id(each, rid)
+        each.attributes["prov.family"] = StringAttr("slice")
+    return DecompResult(ops=[*casts, op], result=op.results[0], region_ids=[rid], pattern_hint="slice_scatter")
 
 
 def decompose_any_real(operands, meta, node_name):
@@ -2325,8 +2434,9 @@ def decompose_any_real(operands, meta, node_name):
     comb = OrIOp(blk.args[0], blk.args[1])
     blk.add_op(comb)
     blk.add_op(YieldOp(comb.results[0]))
+    truth, x = _cast_tensor(x, in_shape, i1)
     red = ReduceOp(x, init.results[0], DenseArrayBase.from_list(i64, dims), Region(blk))
-    ops = [c0, init, red]
+    ops = [c0, init, *truth, red]
     res = red.results[0]
     if reduced != out_shape:
         res = _keepdim_reshape(ops, res, reduced, out_shape, i1)
@@ -2401,8 +2511,10 @@ def decompose_mean_dim(operands, meta, node_name):
     in_shape = _shape_of(x)
     if in_shape is None or any(d < 0 for d in in_shape):
         return _opaque_decomp("aten_mean_dim", operands, meta, "reduce", pattern_hint="reduce_mean")
-    elem = _t_elem(x)
     val: Any = meta["val"]
+    result_elem = _element_type_from_meta(meta)
+    elem = _opmath(result_elem)
+    casts, x = _cast_tensor(x, in_shape, elem)
     out_shape = _static_shape(getattr(val, "shape", []))
     dims = _fx_arg(meta, 1, None)
     if dims is None:
@@ -2434,10 +2546,10 @@ def decompose_mean_dim(operands, meta, node_name):
     dv = _elementwise([summ, sp[1]], rt, _bin_build(DivfOp))
     if dv is None:
         return _opaque_decomp("aten_mean_dim", operands, meta, "reduce", pattern_hint="reduce_mean")
-    ops += dv[0]
-    res = dv[1]
+    narrow, res = _cast_tensor(dv[1], rsh, result_elem)
+    ops = [*casts, *ops, *dv[0], *narrow]
     if rsh != out_shape:  # keepdim -> reshape to insert size-1 dims
-        res = _keepdim_reshape(ops, res, rsh, out_shape, elem)
+        res = _keepdim_reshape(ops, res, rsh, out_shape, result_elem)
         if res is None:
             return _opaque_decomp("aten_mean_dim", operands, meta, "reduce", pattern_hint="reduce_mean")
     rid = _next_region_id("reduce")
@@ -2559,47 +2671,18 @@ def _im2col_max_elems() -> int:
     return _IM2COL_MAX_ELEMS_DEFAULT
 
 
-def _identity_signed_i8_storage(value):
-    """Recover storage only from an exact elementwise signed i8 -> i32 extension.
+def _signed_i8_storage(value):
+    """The i8 tensor that an i32 value extends with its sign, and the operations that make it, or None.
 
-    No range assumption about an arbitrary i32 tensor licenses narrowing it. The
-    original all-parallel identity body must consist solely of extsi and yield.
+    No range assumption about an arbitrary i32 tensor licenses narrowing it.
     """
     from xdsl.dialects.arith import ExtSIOp
-    from xdsl.dialects.builtin import IntegerType
-    from xdsl.dialects.linalg import GenericOp, IteratorType, YieldOp
-    from xdsl.ir.affine import AffineMap
+    from xdsl.dialects.builtin import i8, i32
 
-    owner = value.owner
-    if not isinstance(owner, GenericOp) or len(owner.inputs) != 1 or len(owner.outputs) != 1:
-        return None
-    source = owner.inputs[0]
-    if not isinstance(source.type, TensorType) or not isinstance(value.type, TensorType):
-        return None
-    if source.type.get_shape() != value.type.get_shape():
-        return None
-    narrow, wide = source.type.element_type, value.type.element_type
-    if not (isinstance(narrow, IntegerType) and narrow.width.data == 8
-            and isinstance(wide, IntegerType) and wide.width.data == 32):
-        return None
-    rank = len(source.type.get_shape())
-    identity = AffineMap.identity(rank)
-    if len(owner.indexing_maps) != 2 or any(attr.data != identity for attr in owner.indexing_maps):
-        return None
-    if len(owner.iterator_types) != rank or any(it.data != IteratorType.PARALLEL for it in owner.iterator_types):
-        return None
-    if len(owner.body.blocks) != 1 or len(owner.results) != 1 or owner.results[0] is not value:
-        return None
-    block = owner.body.block
-    body = tuple(block.ops)
-    if len(block.args) != 2 or len(body) != 2:
-        return None
-    extend, end = body
-    if (not isinstance(extend, ExtSIOp) or extend.input is not block.args[0]
-            or extend.result.type != wide or not isinstance(end, YieldOp)
-            or tuple(end.arguments) != (extend.result,)):
-        return None
-    return source
+    ops, source, extension = _integer_product_input(value)
+    if extension is ExtSIOp and source.type.element_type == i8 and value.type.element_type == i32:
+        return ops, source
+    return None
 
 
 def _conv_im2col_matmul(inp, w, bias, *, in_shape, w_shape, out_shape, stride, padding,
@@ -2659,15 +2742,16 @@ def _conv_im2col_matmul(inp, w, bias, *, in_shape, w_shape, out_shape, stride, p
         return None
 
     # Keep accumulator/output arithmetic unchanged while gathering the exact i8
-    # storage underlying a pair of identity signed extensions. This is a source
+    # storage underlying a pair of signed extensions. This is a source
     # portability normalization, not a value-dependent narrowing of i32 inputs.
     storage_elem = elem
-    input_storage, weight_storage = _identity_signed_i8_storage(inp), _identity_signed_i8_storage(w)
+    ops: list[Operation] = []
+    input_storage, weight_storage = _signed_i8_storage(inp), _signed_i8_storage(w)
     if input_storage is not None and weight_storage is not None:
-        inp, w = input_storage, weight_storage
+        ops += [*input_storage[0], *weight_storage[0]]
+        inp, w = input_storage[1], weight_storage[1]
         storage_elem = inp.type.element_type
 
-    ops: list[Operation] = []
     cur = inp
     if ph or pw:
         padded = _pad_ops(inp, storage_elem, list(in_shape), [(0, 0), (0, 0), (ph, ph), (pw, pw)])
@@ -3328,8 +3412,8 @@ def decompose_convolution(operands, meta, node_name):
 # those two ops become identities and a learned "complex" parameter (which torch stores as a
 # real (..., 2) Parameter) needs no conversion at all.
 #
-# Every transform is emitted as `linalg.matmul` against CONSTANT twiddle matrices rather than
-# as a radix-decomposed butterfly network. Three reasons, in order of importance:
+# Every transform is emitted as a matrix product with CONSTANT twiddles that skips zero twiddles
+# (`_dft_matmul`) rather than as a radix-decomposed butterfly network. Three reasons, in order of importance:
 #
 #   1. A consumer's vector schedule matches contractions. A DFT expressed as matmuls
 #      therefore inherits that target's tiling, its integer/half datapath and its
@@ -3449,6 +3533,35 @@ def _restore_axis(src, rest: list[int], out_len: int, axis: int, rank: int, elem
     return ops, cur
 
 
+def _dft_matmul(a, b, m: int, n: int, elem: Any):
+    """``a @ b`` in which a zero of ``b`` takes no part, so that an infinite sample reaches only its own bins."""
+    from xdsl.dialects.arith import AddfOp, CmpfOp, ConstantOp, MulfOp, SelectOp
+    from xdsl.dialects.builtin import AffineMapAttr, FloatAttr
+    from xdsl.dialects.linalg import GenericOp, IteratorType, IteratorTypeAttr, YieldOp
+    from xdsl.ir import Block, Region
+    from xdsl.ir.affine import AffineMap
+
+    result_type = TensorType(elem, [m, n])
+    ops, acc = _zero_acc(result_type, elem)
+    block = Block(arg_types=[elem] * 3)
+    sample, factor, total = block.args
+    zero = ConstantOp(FloatAttr(0.0, elem), elem)
+    counts = CmpfOp(factor, zero.result, "une")
+    term = MulfOp(sample, factor)
+    added = AddfOp(total, term.result)
+    chosen = SelectOp(counts.result, added.result, total)
+    block.add_ops([zero, counts, term, added, chosen, YieldOp(chosen.result)])
+    generic = GenericOp(
+        inputs=[a, b], outputs=[acc], body=Region(block),
+        indexing_maps=[AffineMapAttr(AffineMap.from_callable(f)) for f in (
+            lambda i, j, k: (i, k), lambda i, j, k: (k, j), lambda i, j, k: (i, j))],
+        iterator_types=[IteratorTypeAttr(kind) for kind in (
+            IteratorType.PARALLEL, IteratorType.PARALLEL, IteratorType.REDUCTION)],
+        result_types=[result_type],
+    )
+    return [*ops, generic], generic.results[0]
+
+
 def _twiddles(length: int, n_out: int, *, sign: float, scale: float, period: int | None = None,
               fold: list[float] | None = None):
     """``(cos_matrix, sin_matrix)`` of shape ``(length, n_out)`` for ``e^{sign*i*2*pi*kn/period}``.
@@ -3470,9 +3583,11 @@ def _twiddles(length: int, n_out: int, *, sign: float, scale: float, period: int
         cr, sr = [], []
         mult = scale * (fold[n] if fold is not None else 1.0)
         for k in range(n_out):
-            w = 2.0 * math.pi * k * n / per
-            cr.append(mult * math.cos(w))
-            sr.append(mult * sign * math.sin(w))
+            turn = k * n % per / per
+            exact = {0.0: (1, 0), 0.25: (0, 1), 0.5: (-1, 0), 0.75: (0, -1)}
+            cosine, sine = exact.get(turn) or (math.cos(2.0 * math.pi * turn), math.sin(2.0 * math.pi * turn))
+            cr.append(mult * cosine)
+            sr.append(mult * sign * sine)
         cos_m.append(cr)
         sin_m.append(sr)
     return cos_m, sin_m
@@ -3495,8 +3610,8 @@ def _dft_axis_real_in(x, shape, axis, length, n_out, elem, *, scale):
     c_ops, c_ssa = _const_matrix(cos_m, elem)
     s_ops, s_ssa = _const_matrix(sin_m, elem)
     ops += c_ops + s_ops
-    re_ops, re_flat = _matmul_2d(flat, c_ssa, m, n_out, elem)
-    im_ops, im_flat = _matmul_2d(flat, s_ssa, m, n_out, elem)
+    re_ops, re_flat = _dft_matmul(flat, c_ssa, m, n_out, elem)
+    im_ops, im_flat = _dft_matmul(flat, s_ssa, m, n_out, elem)
     ops += re_ops + im_ops
     out_shape = list(shape)
     out_shape[axis] = n_out
@@ -3533,8 +3648,8 @@ def _dft_axis_complex(re, im, shape, axis, length, n_out, elem, *, sign, scale,
     ops += c_ops + s_ops
     flat_t = TensorType(elem, [m, n_out])
 
-    rc_ops, rc = _matmul_2d(fr, c_ssa, m, n_out, elem)
-    is_ops, is_ = _matmul_2d(fi, s_ssa, m, n_out, elem)
+    rc_ops, rc = _dft_matmul(fr, c_ssa, m, n_out, elem)
+    is_ops, is_ = _dft_matmul(fi, s_ssa, m, n_out, elem)
     ops += rc_ops + is_ops
     # Zr = Xr@C - Xi@S  (the sign of the sine term is already inside S via `sign`)
     zr = _elementwise([rc, is_], flat_t, _bin_build(SubfOp))
@@ -3550,8 +3665,8 @@ def _dft_axis_complex(re, im, shape, axis, length, n_out, elem, *, sign, scale,
     if real_out:
         return ops, rr[1], None, out_shape
 
-    ic_ops, ic = _matmul_2d(fi, c_ssa, m, n_out, elem)
-    rs_ops, rs = _matmul_2d(fr, s_ssa, m, n_out, elem)
+    ic_ops, ic = _dft_matmul(fi, c_ssa, m, n_out, elem)
+    rs_ops, rs = _dft_matmul(fr, s_ssa, m, n_out, elem)
     ops += ic_ops + rs_ops
     zi = _elementwise([ic, rs], flat_t, _bin_build(AddfOp))
     if zi is None:
@@ -4482,59 +4597,8 @@ def _channel_broadcast_map(rank: int):
     return AffineMap(rank, 0, (AffineExpr.dimension(1),))
 
 
-def _resize_matrix(n_in: int, n_out: int, *, align_corners: bool, nearest: bool):
-    """``(n_in, n_out)`` weight matrix for a 1-D resize -- the transform as pure data.
-
-    Every size is static, so the source positions and interpolation weights are compile-time
-    constants and the whole resize is a contraction against this matrix. Same reasoning as the
-    DFT twiddles above: it lands on ``linalg.matmul``, so it inherits the consumer's vector
-    schedule instead of needing a resize kernel.
-    """
-    import math
-
-    mat = [[0.0] * n_out for _ in range(n_in)]
-    for i in range(n_out):
-        if nearest:
-            src = i * (n_in / n_out)
-            y = min(int(math.floor(src)), n_in - 1)
-            mat[y][i] += 1.0
-            continue
-        if align_corners:
-            src = 0.0 if n_out == 1 else i * (n_in - 1) / (n_out - 1)
-        else:
-            src = max((i + 0.5) * (n_in / n_out) - 0.5, 0.0)
-        y0 = min(int(math.floor(src)), n_in - 1)
-        y1 = min(y0 + 1, n_in - 1)
-        t = src - y0
-        mat[y0][i] += 1.0 - t
-        mat[y1][i] += t
-    return mat
-
-
-def _resize_axis(x, shape: list[int], axis: int, mat, n_out: int, elem):
-    """Resize one axis by contracting it with ``mat``. Returns ``(ops, ssa, new_shape)``."""
-    mv = _move_axis_last(x, shape, axis, elem)
-    if mv is None:
-        return None
-    ops, flat, rest = mv
-    m = 1
-    for d in rest:
-        m *= d
-    c_ops, c_ssa = _const_matrix(mat, elem)
-    ops += c_ops
-    mm_ops, prod = _matmul_2d(flat, c_ssa, m, n_out, elem)
-    ops += mm_ops
-    back = _restore_axis(prod, rest, n_out, axis, len(shape), elem)
-    if back is None:
-        return None
-    ops += back[0]
-    new_shape = list(shape)
-    new_shape[axis] = n_out
-    return ops, back[1], new_shape
-
-
 def _decompose_upsample2d(operands, meta, node_name, *, nearest: bool, align_arg: int | None):
-    """aten.upsample_{bilinear,nearest}2d.vec -> two resize contractions (H then W)."""
+    """aten.upsample_{bilinear,nearest}2d.vec -> a generic that reads one or four elements per output."""
     x = operands[0]
     in_shape = _shape_of(x)
     val: Any = meta.get("val")
@@ -4545,20 +4609,9 @@ def _decompose_upsample2d(operands, meta, node_name, *, nearest: bool, align_arg
     if len(out_shape) != 4 or out_shape[:2] != list(in_shape[:2]) or any(d <= 0 for d in out_shape):
         return _opaque_decomp(name, operands[:1], meta, "resize", pattern_hint="resize")
     align = bool(_fx_arg(meta, align_arg, False)) if align_arg is not None else False
-    elem = _t_elem(x)
-    ops: list[Operation] = []
-    cur, cur_shape = x, list(in_shape)
-    for axis in (2, 3):
-        if cur_shape[axis] == out_shape[axis]:
-            continue
-        mat = _resize_matrix(cur_shape[axis], out_shape[axis], align_corners=align, nearest=nearest)
-        step = _resize_axis(cur, cur_shape, axis, mat, out_shape[axis], elem)
-        if step is None:
-            return _opaque_decomp(name, operands[:1], meta, "resize", pattern_hint="resize")
-        ops += step[0]
-        cur, cur_shape = step[1], step[2]
-    if cur is x:
-        return DecompResult(ops=[], result=x, region_ids=[], pattern_hint="resize")
+    from m2m.ir.resize import resize2d
+
+    ops, cur = resize2d(x, out_shape, nearest=nearest, align_corners=align, scales=_fx_arg(meta, 2 if nearest else 3))
     rid = _next_region_id("resize")
     for op in ops:
         _attach_region_id(op, rid)
@@ -4707,25 +4760,15 @@ def decompose_select_int(operands, meta, node_name):
     sizes[dim] = 1
     from xdsl.dialects.tensor import ExtractSliceOp
 
-    # Slice at FULL rank and reshape to the traced output shape, rather than asking
+    # Slice at FULL rank and reshape to the shape without ``dim``, rather than asking
     # extract_slice to rank-reduce. A rank-reducing extract_slice drops EVERY unit dim in
     # `sizes`, not just the selected one, so selecting from e.g. (2,1,2,6,32) yielded
     # (2,6,32) where torch says (1,2,6,32) -- and every consumer then saw the wrong rank.
     # (This surfaced as a permute silently falling back to opaque: the emitted transpose was
     # ill-typed and the verify-fallback discarded it.)
-    val: Any = meta.get("val")
-    out_shape = _static_shape(getattr(val, "shape", [])) if val is not None else None
-    if not out_shape or any(d < 0 for d in out_shape):
-        return _opaque_decomp("aten_select", operands[:1], meta, "layout", pattern_hint="select")
-    elem = src.type.element_type
     op = ExtractSliceOp.from_static_parameters(src, offsets, sizes, [1] * rank)
-    ops: list[Operation] = [op]
-    res = op.results[0]
-    red = _emit_reshape(res, list(out_shape), elem)
-    if red is None:
-        return _opaque_decomp("aten_select", operands[:1], meta, "layout", pattern_hint="select")
-    ops += red[0]
-    res = red[1]
+    reshape, res = _emit_reshape(op.results[0], in_shape[:dim] + in_shape[dim + 1:], src.type.element_type)
+    ops = [op, *reshape]
     rid = _next_region_id("select")
     for o in ops:
         _attach_region_id(o, rid)
@@ -5836,7 +5879,9 @@ def decompose_sum_dim(operands, meta, node_name):
             return _opaque_decomp("aten_sum", operands[:1], meta, "reduce", pattern_hint="reduce_sum")
         ops += cast[0]
         x = cast[1]
-        elem = out_elem
+    elem = _opmath(out_elem)
+    casts, x = _cast_tensor(x, in_shape, elem)
+    ops += casts
     add_cls = AddiOp if isinstance(elem, IntegerType) else AddfOp
     dims = _fx_arg(meta, 1, meta.get("_fx_kwargs", {}).get("dim"))
     if dims is None or isinstance(dims, (list, tuple)) and not dims:
@@ -5847,10 +5892,10 @@ def decompose_sum_dim(operands, meta, node_name):
         dims = list(dims)
     dims = [d % len(in_shape) for d in dims]
     rops, summ, rsh = _reduce(x, in_shape, dims, 0, add_cls, elem)
-    ops += rops
-    res = summ
+    narrow, res = _cast_tensor(summ, rsh, out_elem)
+    ops += [*rops, *narrow]
     if rsh != out_shape:
-        res = _keepdim_reshape(ops, res, rsh, out_shape, elem)
+        res = _keepdim_reshape(ops, res, rsh, out_shape, out_elem)
         if res is None:
             return _opaque_decomp("aten_sum", operands[:1], meta, "reduce", pattern_hint="reduce_sum")
     rid = _next_region_id("reduce")
@@ -6368,7 +6413,7 @@ def decompose_index_tensor(operands, meta, node_name):
     # advanced (broadcast) shape of the integer index tensors, and where it sits in output
     out_rank = len(out_shape)
     rank_adv = out_rank - (R - k)          # output dims contributed by the index broadcast
-    if rank_adv < 1 or p0 + rank_adv > out_rank:
+    if rank_adv < 0 or p0 + rank_adv > out_rank:
         return bail()
     adv_shape = out_shape[p0:p0 + rank_adv]
     # each index tensor broadcasts onto the adv block (output dims p0 .. p0+rank_adv-1)
@@ -6376,7 +6421,7 @@ def decompose_index_tensor(operands, meta, node_name):
     if any(m is None for m in base_maps):
         return bail()
 
-    from xdsl.dialects.arith import IndexCastOp
+    from xdsl.dialects.arith import AddiOp, CmpiOp, ConstantOp, IndexCastOp, SelectOp
     from xdsl.dialects.builtin import AffineMapAttr, IndexType
     from xdsl.dialects.linalg import GenericOp, IndexOp, IteratorType, IteratorTypeAttr, YieldOp
     from xdsl.dialects.tensor import EmptyOp, ExtractOp
@@ -6399,7 +6444,13 @@ def decompose_index_tensor(operands, meta, node_name):
     for d in range(p0):                                  # free leading: output dim d == source dim d
         ix = IndexOp(d); blk.add_op(ix); coords[d] = ix.results[0]
     for j, a in enumerate(blk.args[:k]):                 # gathered dims p0..pk
-        ic = IndexCastOp(a, IndexType()); blk.add_op(ic); coords[p0 + j] = ic.results[0]
+        ic = IndexCastOp(a, IndexType())
+        size, zero = (ConstantOp.from_int_and_width(n, IndexType()) for n in (src_shape[p0 + j], 0))
+        negative = CmpiOp(ic.results[0], zero.result, "slt")  # A negative index counts from the end.
+        shifted = AddiOp(ic.results[0], size.result)
+        inside = SelectOp(negative.results[0], shifted.results[0], ic.results[0])
+        blk.add_ops([ic, size, zero, negative, shifted, inside])
+        coords[p0 + j] = inside.results[0]
     for s in range(pk + 1, R):                           # free trailing source dims
         out_dim = p0 + rank_adv + (s - (pk + 1))
         ix = IndexOp(out_dim); blk.add_op(ix); coords[s] = ix.results[0]
@@ -6572,15 +6623,12 @@ def decompose_cumsum(operands, meta, node_name):
         return _ordered_cpu_float_cumsum(x, in_shape, dim_arg % len(in_shape), out_elem)
 
     from xdsl.dialects.arith import (
-        AddfOp,
         AddiOp,
         CmpiOp,
         ConstantOp,
-        ExtSIOp,
-        ExtUIOp,
         SelectOp,
     )
-    from xdsl.dialects.builtin import AffineMapAttr, FloatAttr, IntegerAttr, IntegerType
+    from xdsl.dialects.builtin import AffineMapAttr, IntegerAttr
     from xdsl.dialects.linalg import GenericOp, IndexOp, IteratorType, IteratorTypeAttr, YieldOp
     from xdsl.dialects.tensor import SplatOp
     from xdsl.ir import Block, Region
@@ -6596,10 +6644,7 @@ def decompose_cumsum(operands, meta, node_name):
     out_t = TensorType(out_elem, out_shape)
 
     # zero accumulator init (splat over the full result shape)
-    if isinstance(out_elem, IntegerType):
-        zero = ConstantOp(IntegerAttr(0, out_elem), out_elem)
-    else:
-        zero = ConstantOp(FloatAttr(0.0, out_elem), out_elem)
+    zero = ConstantOp(IntegerAttr(0, out_elem), out_elem)
     init = SplatOp(zero.result, [], out_t)
 
     # loop dims: rank parallel (i0..i_{rank-1}) + 1 reduction (j, the last)
@@ -6612,21 +6657,10 @@ def decompose_cumsum(operands, meta, node_name):
     i_idx = IndexOp(dim)
     j_idx = IndexOp(rank)
     cond = CmpiOp(j_idx.results[0], i_idx.results[0], "ule")   # j <= i (lower-triangular mask)
-    body = [i_idx, j_idx, cond]
-    # cast the read element to the accumulator dtype if needed
-    src = blk.args[0]
-    if in_elem != out_elem:
-        if isinstance(in_elem, IntegerType) and isinstance(out_elem, IntegerType):
-            cast = ExtUIOp(src, out_elem) if in_elem.width.data == 1 else ExtSIOp(src, out_elem)
-            body.append(cast)
-            src = cast.results[0]
-        else:
-            # non-int/int dtype change is uncommon for cumsum; bail to opaque
-            return _opaque_decomp("aten_cumsum", operands[:1], meta, "scan", pattern_hint="cumsum")
+    casts, src = _cast_scalar_arg(blk.args[0], out_elem, source_unsigned=_reads_unsigned(meta, 0))
     masked = SelectOp(cond.results[0], src, zero.result)
-    add = AddiOp(blk.args[1], masked.results[0]) if isinstance(out_elem, IntegerType) \
-        else AddfOp(blk.args[1], masked.results[0])
-    body += [masked, add]
+    add = AddiOp(blk.args[1], masked.results[0])
+    body = [i_idx, j_idx, cond, *casts, masked, add]
     for op in body:
         blk.add_op(op)
     blk.add_op(YieldOp(add.results[0]))
@@ -7582,8 +7616,10 @@ def decompose_where_self(operands, meta, node_name):
     from xdsl.dialects.arith import SelectOp
 
     def build(args, oe):
-        s = SelectOp(args[0], args[1], args[2])
-        return [s], s.results[0]
+        (first, a), (second, b) = (
+            _cast_scalar_arg(args[i], oe, source_unsigned=_reads_unsigned(meta, i)) for i in (1, 2))
+        s = SelectOp(args[0], a, b)
+        return [*first, *second, s], s.results[0]
 
     real = _pointwise(operands[:3], meta, build, family="select") if len(operands) >= 3 else None
     if real is not None:
